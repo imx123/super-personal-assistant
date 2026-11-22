@@ -237,6 +237,7 @@ export interface FastRouteReceipt {
   path: 'fast' | 'model'
   /** What the rule decided. */
   outcome: 'existing_ticket' | 'existing_project_pm' | 'standalone_ticket' | 'read_only' | 'escalate' | 'ordinary_reply'
+    | 'refused'
   /** How far the message got. */
   stage: 'accepted' | 'routing' | 'queued' | 'assigned' | 'escalated' | 'model' | 'failed' | 'unconfirmed'
   /** How sure the rule was, between 0 and 1. */
@@ -247,6 +248,10 @@ export interface FastRouteReceipt {
   detail: string
   /** The target the rule found, when it found one. */
   target?: { kind: string; id: string; title: string }
+  /** The node the work is to run on, when the person named one; absent when it runs on the primary node. */
+  targetNodeId?: string
+  /** The name of that node, as the deployment named it. */
+  targetNodeName?: string
   /** The Ticket the work landed in, when one was created or addressed. */
   ticketId?: string
   /** The Worker Session of that Ticket, when it is known. */
@@ -899,7 +904,21 @@ export interface ConsoleTicket {
   title: string
   projectId?: string
   status: string
-  assignment?: { id: string; state: string; report?: { state: string; summary: string; at: string } }
+  assignment?: {
+    id: string
+    state: string
+    /** The node the Assignment runs on, when the control plane pinned one. */
+    nodeId?: string
+    /** The backend inside that node that runs it. */
+    backendId?: string
+    report?: {
+      state: string
+      summary: string
+      at: string
+      /** The files the report named, as the node described them. */
+      artifacts?: { nodeId: string; relativePath: string; sizeBytes: number; sha256: string; updatedAt: string }[]
+    }
+  }
   review?: { id: string; state: string; assignmentId: string; at: string; summary?: string }
   attention?: { question: string }
   manualStop?: { scope: string; at: string }
@@ -1002,9 +1021,27 @@ export interface LiveStateAssignment {
   controlSessionId?: string
   /** The state of the Assignment's own last report; the report's text is not part of it. */
   reportState?: string
+  /** The node the Assignment runs on, when the control plane pinned one. */
+  nodeId?: string
+  /** The files the last report named, as the node described them. */
+  artifacts?: LiveStateArtifact[]
   epoch: number
   startedAt?: string
   endedAt?: string
+}
+
+/**
+ * One file a Worker produced, as the live state names it.
+ *
+ * It is a name and a set of facts about the file, never a path: the reader checks the hash against the file on the node
+ * the Assignment runs on.
+ */
+export interface LiveStateArtifact {
+  nodeId: string
+  relativePath: string
+  sizeBytes: number
+  sha256: string
+  updatedAt: string
 }
 
 /** One scheduled plan as the live state names it. */

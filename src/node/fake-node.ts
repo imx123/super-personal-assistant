@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import {
   NODE_CAPABILITY_DELIVERY_EVIDENCE,
@@ -19,6 +20,7 @@ import {
 } from '../shared/protocol.ts'
 import { workspaceDirectory } from '../shared/workspace-path.ts'
 import { reviewWorkspace, type ReviewDiffLimits } from './review-diff.ts'
+import { resolveLogicalWorkspace } from './workspace-resolver.ts'
 
 /** The fields every Session event carries; the protocol's envelope is not exported directly. */
 export interface NodeEventBase {
@@ -93,6 +95,13 @@ export class FakeNode implements NodePort {
   private readonly options: FakeNodeOptions
   private readonly idempotencyKeys = new Map<string, true>()
   private readonly listeners = new Set<(event: NodeEvent) => void>()
+  /**
+   * The id of this run of the node.
+   *
+   * It is made once, when the node is made, and it never changes while the node lives: the control plane tells two runs
+   * of the same node apart by it, so a number that repeats after a restart is a new number and not a replay.
+   */
+  private readonly bootId = randomUUID()
   private seq = 0
 
   constructor(options: FakeNodeOptions) {
@@ -130,6 +139,7 @@ export class FakeNode implements NodePort {
         const status: NodeStatus = {
           nodeId: registration.nodeId,
           backend: registration.backend,
+          backendId: 'dsh',
           version: registration.version,
           online: true,
           at: this.now(),
@@ -140,7 +150,8 @@ export class FakeNode implements NodePort {
       }
 
       case 'node.heartbeat':
-        this.emitNodeStatus({ ...command.status, capabilities: this.capabilitiesOf(command.status.capabilities) })
+        this.emitNodeStatus({ ...command.status, backendId: 'dsh',
+          capabilities: this.capabilitiesOf(command.status.capabilities) })
         break
 
       case 'workspace.ensure': {
@@ -180,7 +191,9 @@ export class FakeNode implements NodePort {
       }
 
       case 'worker.create': {
-        const workspace = this.resolveWorkspace(command.workspace)
+        // The workspace is either the absolute path the control plane sent or a logical key it resolves against this
+        // node's own root: the two machines do not share a directory tree.
+        const workspace = this.workspaceOfCommand(command.workspace, command.logicalWorkspaceKey)
         const at = this.now()
         const session: SessionRecord = {
           sessionId: command.sessionId,
@@ -705,7 +718,8 @@ export class FakeNode implements NodePort {
       projectId: '',
       role: 'pm',
       type: 'node.status',
-      status,
+      // The boot of this run is the node's own fact: it tells the control plane that the numbers of this run are new.
+      status: { ...status, bootId: this.bootId },
     })
   }
 
@@ -724,6 +738,17 @@ export class FakeNode implements NodePort {
 
   private resolveWorkspace(workspace: string): string {
     return workspaceDirectory(this.options.root, workspace, `workspace escapes node root: ${workspace}`)
+  }
+
+  /**
+   * Resolves the workspace of a command that may name a logical key.
+   *
+   * A logical key names a scope under this node's own root, and the resolver refuses a key that climbs out of it, names a
+   * drive or a UNC path, carries a backslash or is not a safe name at all.
+   */
+  private workspaceOfCommand(workspace: string, logicalKey: string | undefined): string {
+    if (logicalKey === undefined || logicalKey === '') return this.resolveWorkspace(workspace)
+    return resolveLogicalWorkspace(this.options.root, logicalKey)
   }
 
   private now(): string {

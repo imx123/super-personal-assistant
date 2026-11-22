@@ -244,6 +244,7 @@ const ROUTE_OUTCOME: Record<string, string> = {
   read_only: '按权威记录回答',
   escalate: '规则未动手',
   ordinary_reply: '普通对话',
+  refused: '已拒绝（未投递）',
 }
 
 /** How far a routing got, as the console's own words. */
@@ -1165,6 +1166,7 @@ function RouterRoutes(props: { receipts: FastRouteReceipt[]; id: string }): Reac
                 </span>
                 <span className="quiet"> · {ROUTE_STAGE[receipt.stage] ?? receipt.stage}</span>
                 {receipt.target ? <span className="quiet"> · {receipt.target.kind === 'ticket' ? '工单' : '项目'} {receipt.target.title || receipt.target.id}</span> : null}
+                {receipt.targetNodeId ? <span className="quiet"> · 节点 {receipt.targetNodeName || receipt.targetNodeId}</span> : null}
                 {receipt.ticketId ? <span className="quiet"> · 工单 {receipt.ticketId}</span> : null}
                 {receipt.sessionId ? <span className="quiet"> · 会话 {receipt.sessionId}{receipt.sessionStatus ? `（${SESSION_STATUS[receipt.sessionStatus] ?? receipt.sessionStatus}）` : ''}</span> : null}
                 {receipt.answer ? <span className="quiet"> · {receipt.answer}</span> : null}
@@ -2000,15 +2002,26 @@ function ProjectDetail(props: { project: ConsoleProject; revision: number; refre
 /** One Ticket of a Project: its state, its Assignment and its review. */
 function TicketRow(props: { ticket: ConsoleTicket }): ReactElement {
   const ticket = props.ticket
+  const artifacts = ticket.assignment?.report?.artifacts ?? []
   return (
     <div className="setting">
       <span>
         <b>{ticket.title}</b>
         <span className="quiet">
           {ticket.assignment ? `执行状态 ${ASSIGNMENT_STATE[ticket.assignment.state] ?? ticket.assignment.state}` : '尚未派工'}
+          {ticket.assignment?.nodeId ? ` · 节点 ${ticket.assignment.nodeId}${ticket.assignment.backendId ? ` / ${ticket.assignment.backendId}` : ''}` : ''}
           {ticket.assignment?.report ? ` · 报告 ${REPORT_STATE[ticket.assignment.report.state] ?? ticket.assignment.report.state}` : ''}
           {ticket.review ? ` · ${REVIEW_STATE[ticket.review.state] ?? ticket.review.state}` : ''}
         </span>
+        {artifacts.length ? (
+          <ul className="quiet">
+            {artifacts.map(artifact => (
+              <li key={`${artifact.nodeId}:${artifact.relativePath}`}>
+                {artifact.relativePath} · {artifact.sizeBytes} 字节 · sha256 {artifact.sha256.slice(0, 16)}… · 节点 {artifact.nodeId}
+              </li>
+            ))}
+          </ul>
+        ) : null}
       </span>
       <span className={`chip ${statusTone(ticket.status)}`}>{TICKET_STATUS[ticket.status] ?? ticket.status}</span>
     </div>

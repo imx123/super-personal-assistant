@@ -100,6 +100,13 @@ export interface LiveStateHost {
   plans(): ReadonlyArray<LiveStatePlanSource>
   /** The id of the Session that is the Router of this control plane. */
   routerSessionId(): string
+  /**
+   * The node an Assignment runs on, when the control plane has pinned one.
+   *
+   * It is what tells a reader which machine a Ticket's work is on: the Assignment's own files live there and nowhere
+   * else.
+   */
+  nodeIdOfAssignment?(assignmentId: string): string | undefined
 }
 
 /** One bounded list of the live state. */
@@ -195,10 +202,28 @@ export interface LiveStateAssignment {
   readonly controlSessionId?: string
   /** The state of the Assignment's own last report; the report's text is not part of it. */
   readonly reportState?: string
+  /** The node the Assignment runs on, when the control plane pinned one. */
+  readonly nodeId?: string
+  /** The files the last report named, as the node described them. */
+  readonly artifacts?: readonly LiveStateArtifact[]
   /** The lifecycle generation of the Assignment, as the resolver counts them. */
   readonly epoch: number
   readonly startedAt?: string
   readonly endedAt?: string
+}
+
+/**
+ * One file a Worker produced, as the live state names it.
+ *
+ * It is a name and a set of facts about the file, never a path: the reader checks the hash against the file on the node
+ * the Assignment runs on.
+ */
+export interface LiveStateArtifact {
+  readonly nodeId: string
+  readonly relativePath: string
+  readonly sizeBytes: number
+  readonly sha256: string
+  readonly updatedAt: string
 }
 
 /** One scheduled plan, as the live state names it. */
@@ -520,12 +545,19 @@ export class LiveStateService {
   private assignmentFacts(entry: OwnedAssignment, sessionOfAssignment: ReadonlyMap<string, string>): LiveStateAssignment {
     const { ticket, assignment } = entry
     const sessionId = sessionOfAssignment.get(assignment.id) ?? assignment.controlSessionId ?? assignment.sessionId
+    const nodeId = this.host.nodeIdOfAssignment?.(assignment.id)
+    const artifacts = assignment.report?.artifacts
     return {
       assignmentId: assignment.id,
       ticketId: ticket.id,
       state: assignment.state,
       ...(sessionId === undefined ? {} : { sessionId, controlSessionId: sessionId }),
       ...(assignment.report === undefined ? {} : { reportState: assignment.report.state }),
+      ...(nodeId === undefined ? {} : { nodeId }),
+      ...(artifacts === undefined || artifacts.length === 0 ? {} : { artifacts: artifacts.map(artifact => ({
+        nodeId: artifact.nodeId, relativePath: artifact.relativePath, sizeBytes: artifact.sizeBytes,
+        sha256: artifact.sha256, updatedAt: artifact.updatedAt,
+      })) }),
       epoch: assignmentEpochOf(ticket, assignment.id),
       ...(assignment.startedAt === undefined ? {} : { startedAt: assignment.startedAt }),
       ...(assignment.endedAt === undefined ? {} : { endedAt: assignment.endedAt }),

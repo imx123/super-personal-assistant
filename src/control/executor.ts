@@ -31,6 +31,17 @@ export interface NodeExecutorHost {
   /** The Session id `createWorkerSession` gives this Assignment. */
   workerSessionId(ticketId: string, assignmentId: string): string
   /**
+   * Run the launch of a Worker once the transaction that created its Assignment has settled.
+   *
+   * The Engine calls `start` inside a domain transaction, and the target of an Assignment is written in that very
+   * transaction: a Worker that was created before the target was written down would look for its target, find none, and
+   * fall back to another machine. The host therefore defers the launch to the end of the transaction — the transaction's
+   * own commit hook, when it has one — and the launch finds the target that was written with the Assignment.
+   *
+   * The hook is optional: a host without one runs the launch right away, exactly as it always did.
+   */
+  deferLaunch?(run: () => void): void
+  /**
    * The text one Input contributes to a delivery. A `text` or `note` Input carries its own; a `trigger` Input names only
    * its Trigger, so the host resolves the Trigger's message (and its newest title, goal, scope and note) from its store.
    * Returns undefined when the Input carries no text this host can resolve.
@@ -135,14 +146,31 @@ export class NodeExecutor implements Executor {
 
   /**
    * Create the Assignment's Worker Session without blocking the Engine transaction that queued it.
+   *
+   * The launch waits for the transaction that created the Assignment when the host says so: the Assignment's target is
+   * written in that transaction, and a Worker that started before it was written down would run on the wrong machine.
+   * Everything after the launch stays the same — the node round trip runs asynchronously, and its continuation, not this
+   * call, reports back.
    */
   start(ticket: Ticket, assignment: Assignment): void {
+    const launch = (): void => {
+      try {
+        // No await: the node round trip runs asynchronously, and its continuation, not this call, reports back.
+        const prompt = this.host.taskPrompt(ticket)
+        void this.host.createWorkerSession(ticket.projectId, assignment.id, ticket.id, prompt)
+          .then(() => { this.host.assignmentStarted(ticket.id, assignment.id) })
+          .catch(error => { this.fail(ticket.id, assignment.id, errorText(error)) })
+      } catch (error) {
+        this.fail(ticket.id, assignment.id, errorText(error))
+      }
+    }
+    const defer = this.host.deferLaunch
+    if (defer === undefined) {
+      launch()
+      return
+    }
     try {
-      // No await: the node round trip runs asynchronously, and its continuation, not this call, reports back.
-      const prompt = this.host.taskPrompt(ticket)
-      void this.host.createWorkerSession(ticket.projectId, assignment.id, ticket.id, prompt)
-        .then(() => { this.host.assignmentStarted(ticket.id, assignment.id) })
-        .catch(error => { this.fail(ticket.id, assignment.id, errorText(error)) })
+      defer(launch)
     } catch (error) {
       this.fail(ticket.id, assignment.id, errorText(error))
     }

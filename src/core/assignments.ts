@@ -2,7 +2,7 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
-import type { ReportState, Ticket } from './model.ts'
+import type { ReportState, Ticket, WorkerArtifact } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -18,6 +18,13 @@ export interface WorkerReport {
   askedBy?: string
   /** The person's question this report answers, which the worker thereby takes up; authorizes the main Session to send an answer reply. */
   answers?: string
+  /**
+   * The files the Worker produced, as the node described them.
+   *
+   * They are names, not paths: each one says which node holds the file, in which workspace and under which relative name,
+   * with the size, the hash and the timestamp a reader checks it against. They are read as data and bounded on the way in.
+   */
+  artifacts?: readonly WorkerArtifact[]
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 
@@ -137,7 +144,9 @@ export class Assignments extends EnginePart {
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
-    assignment.report = { state: report.state, summary: report.summary, at }
+    assignment.report = { state: report.state, summary: report.summary, at,
+      ...(report.artifacts === undefined || report.artifacts.length === 0
+        ? {} : { artifacts: report.artifacts.map(artifact => ({ ...artifact })) }) }
     // A result the Worker has moved on from is no longer under review: a newer report replaces the one that waits for
     // the PM, so the PM never reviews a result the Worker has already superseded.
     if (report.state !== 'ready') this.tickets.withdrawReview(ticket, assignment.id)

@@ -343,6 +343,32 @@ export type AssignmentState = 'pending' | 'running' | 'ended'
  * ready (`ready`), a person must act to unblock or recover it (`blocked` or `failed`), or nothing is left to do (`dropped`).
  */
 export type ReportState = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
+
+/**
+ * One file a Worker produced, as the report names it.
+ *
+ * The reference is a *name*, never a path: it says which node holds the file, in which logical workspace and under which
+ * relative name. It never carries an absolute path and never carries a URL, so a report cannot point a reader at a file
+ * outside the workspace it belongs to.
+ *
+ * The size, the hash and the timestamp are the facts a reader checks the file against. The node computed them; the
+ * control plane checked that they belong to the Assignment's own node and workspace.
+ */
+export interface WorkerArtifact {
+  /** The node that holds the file. */
+  nodeId: string
+  /** The logical workspace the file belongs to; empty when the control plane shares a file system with the node. */
+  logicalWorkspaceKey: string
+  /** The name of the file, relative to the workspace root. */
+  relativePath: string
+  /** The size of the file in bytes. */
+  sizeBytes: number
+  /** The SHA-256 of the file's content, in lower-case hex. */
+  sha256: string
+  /** When the file was last written, as an ISO 8601 timestamp. */
+  updatedAt: string
+}
+
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
   id: string
@@ -366,7 +392,7 @@ export interface Assignment {
    * keeps working while the domain's own name stays `controlSessionId`.
    */
   sessionId?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string; artifacts?: WorkerArtifact[] }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**

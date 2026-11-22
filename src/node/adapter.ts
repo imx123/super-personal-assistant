@@ -65,6 +65,13 @@ export interface BackendEnsureInput {
   readonly ticketId?: string
   /** The Assignment a Worker Session executes. */
   readonly assignmentId?: string
+  /**
+   * The logical workspace the Session runs in, as the control plane named it.
+   *
+   * It is what the node's own file references carry: a file is named by its scope and its relative name, never by an
+   * absolute path that would mean nothing on another machine.
+   */
+  readonly logicalWorkspaceKey?: string
 }
 
 /**

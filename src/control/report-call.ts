@@ -45,8 +45,11 @@ export interface ReportCallRecord {
 export function reportPayloadHash(ticketId: string, assignmentId: string, report: WorkerReport,
   appliedMemoryIds: readonly string[] = []): string {
   const named = [...appliedMemoryIds].map(id => id.trim()).filter(id => id !== '').sort()
+  // The files the report names are part of the payload: the same report about the same work but with another file is
+  // another claim, and it may not be carried out over the one that was recorded.
+  const files = (report.artifacts ?? []).map(artifact => [artifact.nodeId, artifact.relativePath, artifact.sha256])
   return createHash('sha256').update(JSON.stringify([
-    ticketId, assignmentId, report.state, report.summary.trim(), report.question ?? null, named,
+    ticketId, assignmentId, report.state, report.summary.trim(), report.question ?? null, named, files,
   ])).digest('hex')
 }
 

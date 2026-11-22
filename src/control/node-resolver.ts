@@ -94,8 +94,13 @@ export interface NodeResolverHost {
   readonly backendId: string;
   /** The Session record, when the control plane holds one. */
   session(sessionId: string): SessionRecord | undefined;
-  /** The node's own status, when it registered. */
-  nodeStatus(): NodeStatus | undefined;
+  /**
+   * The status of a node, when it reported one.
+   *
+   * The node is named, because a control plane may hold more than one: the status of the node that owns a Session says
+   * whether that Session may be reached. Without a name the host's own node is meant.
+   */
+  nodeStatus(nodeId?: string): NodeStatus | undefined;
   /** The Ticket by its own id. */
   ticket(ticketId: string): Ticket | undefined;
   /** The Ticket that owns an Assignment. */
@@ -108,6 +113,35 @@ export interface NodeResolverHost {
   nodeTrustEpoch(): number;
   /** The lifecycle generation of a managed Session (a PM or the Router). */
   sessionLifecycleEpoch(sessionId: string): number;
+  /**
+   * The node a Session runs on, when the control plane knows one of its own for it.
+   *
+   * It is what lets the resolver work with more than one node: a Session of another machine is still a Session of this
+   * control plane, and the node it names is the one that may be reached for it.
+   */
+  nodeIdOfSession?(sessionId: string): string | undefined;
+  /** The backend a Session runs in, when the control plane knows one of its own for it. */
+  backendIdOfSession?(sessionId: string): string | undefined;
+  /**
+   * The target of an Assignment, when the control plane has pinned one.
+   *
+   * A dispatch creates the Worker of an Assignment, and the Assignment's target says which machine runs it.
+   */
+  targetOfAssignment?(assignmentId: string):
+    { nodeId: string; backendId: string; logicalWorkspaceKey?: string } | undefined;
+  /**
+   * Whether this control plane knows the node and may act for its Sessions.
+   *
+   * A Session of a node this control plane does not have is a Session of another machine, and it is refused as one.
+   */
+  hasNode?(nodeId: string): boolean;
+  /**
+   * The live facts of every node, when the control plane holds more than one.
+   *
+   * The resolver reads them instead of describing its own single node, so the live picture and the resolver never
+   * disagree about which nodes exist.
+   */
+  liveNodeSnapshots?(): ReadonlyArray<NodeLiveSnapshot>;
 }
 
 /**
@@ -197,6 +231,10 @@ export class SingleNodeResolver implements NodeResolver<ResolvedTarget> {
 
   /** The one node of this control plane, as the live snapshot reads it. */
   getLiveNodeSnapshots(): ReadonlyArray<NodeLiveSnapshot> {
+    // A control plane with more than one node reads the facts from the seam that holds them, so the live picture and the
+    // resolver never disagree about which nodes exist.
+    const own = this.host.liveNodeSnapshots?.()
+    if (own !== undefined) return own
     const status = this.host.nodeStatus()
     const capabilities = status?.capabilities ?? []
     return [{
@@ -239,8 +277,8 @@ export class SingleNodeResolver implements NodeResolver<ResolvedTarget> {
     }
     // A command for an offline node never leaves this control plane. The operator's own paths still go out: a stop the
     // node cannot take is reported as unconfirmed, not as a refusal.
-    if (!explicit && this.host.nodeStatus()?.online === false) {
-      return this.refuse('NODE_OFFLINE', `The node ${this.host.nodeId} is offline`, record.nodeId)
+    if (!explicit && this.statusOf(record)?.online === false) {
+      return this.refuse('NODE_OFFLINE', `The node ${this.nodeOf(record)} is offline`, record.nodeId)
     }
     // A Session whose lifecycle is over is no target for a message or an interrupt.
     if ((record.status === 'stopped' || record.status === 'archived') && (op === 'message' || op === 'interrupt')) {
@@ -297,8 +335,8 @@ export class SingleNodeResolver implements NodeResolver<ResolvedTarget> {
       if (op !== 'dispatch') {
         return this.refuse('TARGET_NOT_FOUND', `There is no Worker Session ${sessionId}`)
       }
-      if (this.host.nodeStatus()?.online === false) {
-        return this.refuse('NODE_OFFLINE', `The node ${this.host.nodeId} is offline`)
+      if (this.host.nodeStatus(this.targetNodeOf(assignmentId))?.online === false) {
+        return this.refuse('NODE_OFFLINE', `The node ${this.targetNodeOf(assignmentId)} is offline`)
       }
       return this.acceptAssignment(ticket, assignmentId, sessionId)
     }
@@ -316,8 +354,8 @@ export class SingleNodeResolver implements NodeResolver<ResolvedTarget> {
     }
     // A command for an offline node never leaves this control plane. The callback of a Worker is not such a command: it
     // has already arrived, so the liveness of the other direction may not refuse it.
-    if (!explicit && !INBOUND_CALLBACK_OPS.has(op) && this.host.nodeStatus()?.online === false) {
-      return this.refuse('NODE_OFFLINE', `The node ${this.host.nodeId} is offline`, record.nodeId)
+    if (!explicit && !INBOUND_CALLBACK_OPS.has(op) && this.statusOf(record)?.online === false) {
+      return this.refuse('NODE_OFFLINE', `The node ${this.nodeOf(record)} is offline`, record.nodeId)
     }
     return this.accept(record, ticket, this.assignmentEpoch(ticket, assignmentId))
   }
@@ -354,12 +392,56 @@ export class SingleNodeResolver implements NodeResolver<ResolvedTarget> {
    * The reason a Session does not belong to this control plane's node, when it does not.
    *
    * A record that names no node at all is a record from before the binding existed, and it is left alone: the control
-   * plane owns every Session it holds. A record that names another node is a Session of another machine, and this one
-   * may not act for it.
+   * plane owns every Session it holds. A record that names a node this control plane has is a Session of another machine
+   * of the same control plane, and it is reached through that node. A record that names a node this control plane does
+   * not have is a Session of another installation, and this one may not act for it.
    */
   private foreignBinding(record: SessionRecord): string | undefined {
-    if (record.nodeId === '' || record.nodeId === this.host.nodeId) return undefined
+    if (record.nodeId === '') return undefined
+    const known = this.host.hasNode
+    if (known !== undefined) {
+      if (known(record.nodeId)) return undefined
+      return `The Session ${record.sessionId} belongs to the node ${record.nodeId}, not to this control plane`
+    }
+    if (record.nodeId === this.host.nodeId) return undefined
     return `The Session ${record.sessionId} belongs to the node ${record.nodeId}, not to ${this.host.nodeId}`
+  }
+
+  /**
+   * The node a Session runs on.
+   *
+   * The control plane's own answer wins: a Session that was pinned to a machine is reached through that machine. A
+   * record that names no node is a record from before the binding existed, and it belongs to the host's own node.
+   */
+  private nodeOf(record: SessionRecord): string {
+    const named = this.host.nodeIdOfSession?.(record.sessionId)
+    if (named !== undefined && named !== '') return named
+    if (record.nodeId !== '') return record.nodeId
+    return this.host.nodeId
+  }
+
+  /** The backend a Session runs in. */
+  private backendOf(record: SessionRecord): string {
+    const named = this.host.backendIdOfSession?.(record.sessionId)
+    if (named !== undefined && named !== '') return named
+    return this.host.backendId
+  }
+
+  /** The status of the node that owns a Session. */
+  private statusOf(record: SessionRecord): NodeStatus | undefined {
+    return this.host.nodeStatus(this.nodeOf(record))
+  }
+
+  /**
+   * The node an Assignment runs on.
+   *
+   * The target the control plane pinned is the answer when there is one: the Assignment was decided to run on that
+   * machine, and the resolver does not decide it again. Without a target the host's own node is meant.
+   */
+  private targetNodeOf(assignmentId: string): string {
+    const target = this.host.targetOfAssignment?.(assignmentId)
+    if (target !== undefined && target.nodeId !== '') return target.nodeId
+    return this.host.nodeId
   }
 
   /**
@@ -416,8 +498,8 @@ export class SingleNodeResolver implements NodeResolver<ResolvedTarget> {
       ...(record.assignmentId === undefined ? {} : { assignmentId: record.assignmentId }),
       ...(ticket === undefined ? {} : { ticketId: ticket.id }),
       binding: {
-        nodeId: this.host.nodeId,
-        backendId: this.host.backendId,
+        nodeId: this.nodeOf(record),
+        backendId: this.backendOf(record),
         logicalWorkspaceKey: record.projectId,
       },
     }
@@ -445,6 +527,7 @@ export class SingleNodeResolver implements NodeResolver<ResolvedTarget> {
    */
   private acceptAssignment(ticket: Ticket, assignmentId: string, sessionId: string): NodeResolutionResult<ResolvedTarget> {
     const scope = ticket.projectId ?? ticket.id
+    const target = this.host.targetOfAssignment?.(assignmentId)
     return {
       ok: true,
       handle: {
@@ -453,7 +536,11 @@ export class SingleNodeResolver implements NodeResolver<ResolvedTarget> {
         projectId: scope,
         assignmentId,
         ticketId: ticket.id,
-        binding: { nodeId: this.host.nodeId, backendId: this.host.backendId, logicalWorkspaceKey: scope },
+        binding: {
+          nodeId: target?.nodeId ?? this.host.nodeId,
+          backendId: target?.backendId ?? this.host.backendId,
+          logicalWorkspaceKey: target?.logicalWorkspaceKey ?? scope,
+        },
       },
       generation: {
         nodeTrustEpoch: this.host.nodeTrustEpoch(),

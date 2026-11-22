@@ -11,7 +11,7 @@
 import { NODE_CAPABILITY_DELIVERY_EVIDENCE, NODE_CAPABILITY_GIT_REVIEW_DIFF, NODE_CAPABILITY_SESSION_RESUME,
   NODE_CAPABILITY_TWO_STAGE_RECEIPT, NODE_CAPABILITY_TURN_INTERRUPT, type BackendCapabilities, type BackendKind,
   type DeliveryEvidence, type NodeStatus, type RoleProfile, type RouterModel, type SessionInspection } from '../../shared/protocol.ts'
-import type { BackendAdapter, BackendEnsureInput, BackendEvent } from '../adapter.ts'
+import type { BackendAdapter, BackendEnsureInput, BackendEvent, NodeSessionRole } from '../adapter.ts'
 
 /** One Session the fake backend holds. */
 interface FakeSession {
@@ -35,12 +35,22 @@ export interface FakeBackendAdapterOptions {
   /** What this backend can really do; the fake never pretends to offer more. */
   readonly capabilities: BackendCapabilities
   /**
-   * The runtime session id every Session of this backend reports.
+   * The runtime session id this backend hands out.
    *
    * Two fakes may name the same one on purpose: the id is only unique inside the backend that handed it out, and the node
-   * keeps every runtime Session under the whole tuple.
+   * keeps every runtime Session under the whole tuple. It is the id of the **first Worker** of this backend; every other
+   * Session of the same backend gets an id of its own, because two Sessions of one backend may not share one runtime
+   * Session.
    */
   readonly backendSessionId?: string
+  /**
+   * The runtime session id of one Session, when the test wants to name it itself.
+   *
+   * A callback is the way a test forces two Sessions of one backend onto the same runtime id and watches the node refuse
+   * it. Without one the fake names the ids itself, and they are always stable: the same Session keeps its id for as
+   * long as it lives.
+   */
+  readonly runtimeSessionIdOf?: (sessionId: string, role: NodeSessionRole) => string
   /** The protocol capability names this backend advertises; derived from the matrix when it is not given. */
   readonly protocolCapabilities?: readonly string[]
   /** The version the status reports. */
@@ -73,6 +83,13 @@ export class FakeBackendAdapter implements BackendAdapter {
   readonly kind: BackendKind
   /** The Sessions this backend holds, by the control plane's own Session id. */
   readonly sessions = new Map<string, FakeSession>()
+  /**
+   * The control-plane token every Session of this backend was given.
+   *
+   * A test reads it to act as the Session itself — to make the report the node would make — and the backend keeps it
+   * because the node hands it to the Session's tools and never reads it.
+   */
+  readonly tokens = new Map<string, string>()
   /** The messages every Session received, by the control plane's own Session id. */
   readonly messages = new Map<string, string[]>()
   /** The deliveries this backend was asked to make, by Session and by their key. */
@@ -84,6 +101,14 @@ export class FakeBackendAdapter implements BackendAdapter {
   /** The runtime session id this backend hands out for every Session it runs. */
   readonly backendSessionId: string
   /**
+   * The runtime session id of every Session this backend holds, by the control plane's own Session id.
+   *
+   * A runtime session id is only unique inside the backend that handed it out: two backends may answer with the very same
+   * string. Two Sessions of the *same* backend may not — the node refuses to bind one runtime Session to two control
+   * Sessions — so every Session of one backend gets an id of its own. The id of a Session never changes while it lives.
+   */
+  readonly runtimeIds = new Map<string, string>()
+  /**
    * The turn interrupt, when this backend can end a turn.
    *
    * A backend that cannot end a turn does not offer the call at all: the node refuses the request with its own code
@@ -94,6 +119,10 @@ export class FakeBackendAdapter implements BackendAdapter {
   private readonly options: FakeBackendAdapterOptions
   private readonly listeners = new Set<(event: BackendEvent) => void>()
   private readonly pending = new Map<string, { text: string; key: string }[]>()
+  /** How many Sessions of one role this backend has already named an id for. */
+  private readonly roleOrdinals = new Map<string, number>()
+  /** Whether the shared runtime session id is already taken by a Worker of this backend. */
+  private workerRuntimeIdTaken = false
 
   constructor(options: FakeBackendAdapterOptions) {
     this.options = options
@@ -131,8 +160,8 @@ export class FakeBackendAdapter implements BackendAdapter {
 
   /** The backend's own status. */
   nodeStatus(): NodeStatus {
-    return { nodeId: this.options.nodeId, backend: this.kind, version: this.options.version ?? '0.1.0',
-      online: true, at: this.now(), capabilities: this.protocolCapabilities() }
+    return { nodeId: this.options.nodeId, backend: this.kind, backendId: this.backendId,
+      version: this.options.version ?? '0.1.0', online: true, at: this.now(), capabilities: this.protocolCapabilities() }
   }
 
   /** Open a turn the Session keeps running, and report the turn's number. */
@@ -167,7 +196,40 @@ export class FakeBackendAdapter implements BackendAdapter {
     this.calls.push('ensure:' + input.sessionId)
     this.sessions.set(input.sessionId, { sessionId: input.sessionId, workspace: input.workspace, title: input.title,
       role: input.role, status: 'idle', counter: 0 })
+    this.tokens.set(input.sessionId, input.sessionToken)
+    // The runtime session id is named once and kept: the same Session always answers with the same id.
+    this.runtimeIds.set(input.sessionId, this.runtimeIdOf(input.sessionId, input.role))
     this.publish({ type: 'session.status', sessionId: input.sessionId, status: 'idle' })
+  }
+
+  /**
+   * The runtime session id of one Session.
+   *
+   * The first Worker of this backend keeps the shared id: two nodes may hold the very same one, and the node keeps every
+   * runtime Session under the whole tuple. Every other Session of the same backend — the Router, the manager and every
+   * Worker after the first — gets an id of its own, because two Sessions of one backend may never share one runtime
+   * Session: the node refuses that instead of publishing an inspection that only looks valid.
+   */
+  private runtimeIdOf(sessionId: string, role: NodeSessionRole): string {
+    const known = this.runtimeIds.get(sessionId)
+    if (known !== undefined) return known
+    const named = this.options.runtimeSessionIdOf?.(sessionId, role)
+    if (named !== undefined && named !== '') {
+      this.runtimeIds.set(sessionId, named)
+      return named
+    }
+    const base = this.backendSessionId
+    let id: string
+    if (role === 'worker' && !this.workerRuntimeIdTaken) {
+      this.workerRuntimeIdTaken = true
+      id = base
+    } else {
+      const ordinal = (this.roleOrdinals.get(role) ?? 0) + 1
+      this.roleOrdinals.set(role, ordinal)
+      id = `${base}-${role}-${ordinal}`
+    }
+    this.runtimeIds.set(sessionId, id)
+    return id
   }
 
   async promptSession(sessionId: string, idempotencyKey: string, text: string, _sessionToken?: string,
@@ -218,7 +280,7 @@ export class FakeBackendAdapter implements BackendAdapter {
       found: true,
       status: session.status,
       ...(session.turn === undefined ? {} : { turn: session.turn }),
-      backendSessionId: this.backendSessionId,
+      backendSessionId: this.runtimeIds.get(sessionId) ?? this.runtimeIdOf(sessionId, session.role),
     }
   }
 

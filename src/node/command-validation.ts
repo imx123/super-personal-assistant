@@ -105,6 +105,10 @@ export function validateNodeCommand(value: unknown): NodeCommand {
       identifier(command, 'sessionToken', type)
       stringField(command, 'prompt', type)
       profileField(command.profile, `${type}.profile`)
+      // The logical workspace names a directory under the node's own root: the two machines do not share a directory
+      // tree, so the control plane names a scope and the node resolves it.
+      optionalString(command, 'logicalWorkspaceKey', type)
+      optionalString(command, 'backendId', type)
       break
 
     // The Router belongs to no Project: it names its own Session and its own workspace, and nothing else.

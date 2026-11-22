@@ -134,7 +134,9 @@ export class DshBackendAdapter implements BackendAdapter {
   /** The backend's own status, with the backend's identity and the capabilities it really offers. */
   nodeStatus(): NodeStatus {
     const status = this.host.nodeStatus()
-    return { ...status, backend: this.kind, capabilities: this.protocolCapabilities() }
+    // The backend's own id is part of the advertisement: a command that names another backend is refused, and the
+    // control plane checks the id it configured against the one the node reports.
+    return { ...status, backend: this.kind, backendId: this.backendId, capabilities: this.protocolCapabilities() }
   }
 
   async ensureSession(input: BackendEnsureInput): Promise<void> {

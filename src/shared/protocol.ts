@@ -324,11 +324,27 @@ export interface SessionInspection {
 export interface NodeStatus {
   nodeId: string
   backend: BackendKind
+  /**
+   * The backend's own id inside this node, when the node names it.
+   *
+   * It is what tells two backends of one node apart, and it is what a command's own `backendId` is checked against: a
+   * command that names another backend is refused rather than carried out by the wrong one. The field is optional, so a
+   * node of an older version keeps working and its commands are simply not checked against it.
+   */
+  backendId?: string
   version: string
   online: boolean
   /** ISO 8601 timestamp with an explicit offset. */
   at: string
   capabilities?: readonly string[]
+  /**
+   * The id of this run of the node, when the node names it.
+   *
+   * A node restarts and counts its events from 1 again, so the numbers of two runs are told apart by this id: a number
+   * that repeats after a restart is a new number, not a replay. The field is optional, so a node of an older version
+   * keeps the older behaviour and the control plane falls back to the continuity of its own connection.
+   */
+  bootId?: string
 }
 
 /** Fields every command carries. */
@@ -354,7 +370,7 @@ interface CommandEnvelope {
  * command of its own.
  */
 export type NodeCommand =
-  | (CommandEnvelope & { type: 'node.register'; registration: NodeRegistration })
+  | (CommandEnvelope & { type: 'node.register'; registration: MultiNodeNodeRegistration })
   | (CommandEnvelope & { type: 'node.heartbeat'; status: NodeStatus })
   | (CommandEnvelope & { type: 'project.bind'; projectId: string; workspace: string })
   | (CommandEnvelope & {
@@ -376,7 +392,7 @@ export type NodeCommand =
     profile: RoleProfile
     sessionToken: string
     prompt: string
-  })
+  } & WorkerCreateExtension)
   | (CommandEnvelope & {
     /**
      * Ensure the Router Session.
@@ -826,3 +842,95 @@ export function backendCapabilitiesOf(names: readonly string[] | undefined): Bac
     gitReviewDiff: offered.has(NODE_CAPABILITY_GIT_REVIEW_DIFF),
   }
 }
+
+// === MULTI-NODE ROUTING V1 ===
+
+/**
+ * The fact of one run of a node.
+ *
+ * A node restarts, and after a restart its own event counter starts from 1 again. The boot id is what tells two runs of
+ * the same node apart, so an upstream cursor may be kept per node **and** per boot: a number that repeats after a
+ * restart is a new number, not a replay of an old one.
+ *
+ * The field is optional everywhere: a node that does not report a boot id keeps the older behaviour, and the control
+ * plane falls back to the continuity of its own connection.
+ */
+export interface NodeBootFact {
+  /** The id of this run of the node; it changes when the node restarts. */
+  readonly bootId?: string
+}
+
+/** The status a node reports, with the boot it reports from. */
+export type MultiNodeNodeStatus = NodeStatus & NodeBootFact
+
+/** The registration a node sends, with the boot it registers from. */
+export type MultiNodeNodeRegistration = NodeRegistration & NodeBootFact
+
+/**
+ * The extension of the `worker.create` command that names the target of the work.
+ *
+ * A Worker of an independent Ticket runs on a node the control plane chose, and the two machines do not share a file
+ * system: the control plane cannot name a directory the node would understand. It names a **logical workspace key**
+ * instead (`standalone/<ticketId>`), and the node resolves it against its own root.
+ *
+ * The fields are optional: a command without them keeps the older meaning — the node's own default backend and the
+ * absolute workspace the command already carried.
+ */
+export interface WorkerCreateExtension {
+  /** The logical workspace of the Session, as the control plane names it. */
+  readonly logicalWorkspaceKey?: string
+  /** The backend inside the node that runs the Session. */
+  readonly backendId?: string
+}
+
+/**
+ * One file a Worker produced, as the node reports it.
+ *
+ * The reference is a *name*, never a path: it says which node holds the file, in which logical workspace and under which
+ * relative name. It never carries an absolute path and never carries a URL, so a report cannot point a reader at a file
+ * outside the workspace it belongs to.
+ *
+ * The size, the hash and the timestamps are the facts a reader checks the file against. The control plane re-derives
+ * them itself when it can, and never believes a hash it did not compute.
+ */
+export interface ArtifactRef {
+  /** The node that holds the file. */
+  readonly nodeId: string
+  /** The logical workspace the file belongs to. */
+  readonly logicalWorkspaceKey: string
+  /** The name of the file, relative to the workspace root. */
+  readonly relativePath: string
+  /** The size of the file in bytes. */
+  readonly sizeBytes: number
+  /** The SHA-256 of the file's content, in lower-case hex. */
+  readonly sha256: string
+  /** When the file was last written, as an ISO 8601 timestamp. */
+  readonly updatedAt: string
+}
+
+/**
+ * How a delivery was received.
+ *
+ * The two stages are different facts and are never merged: `inbox` is a proof that the message waits in the target's
+ * inbox, and `consumed` is a proof that a turn of the target read it. A backend that cannot prove the second stage says
+ * `inbox` and nothing more — the console shows the stage it really has.
+ */
+export type DeliveryMode = 'inbox' | 'consumed' | 'unknown'
+
+/** The extension of the event envelope that names the backend behind the fact. */
+export interface NodeBackendFact {
+  /** The backend inside the node that produced the fact. */
+  readonly backendId?: string
+}
+
+/** The event envelope, with the backend the fact came from. */
+export type MultiNodeEventEnvelope = EventEnvelope & NodeBackendFact
+
+/**
+ * The Session record, with the backend the Session runs in.
+ *
+ * A node may run more than one backend, and the name of the backend is what tells two Sessions apart inside one node.
+ * The field is optional, so a record persisted before the binding existed loads as a Session of the control plane's own
+ * backend.
+ */
+export type MultiNodeSessionRecord = SessionRecord & { readonly backendId?: string }

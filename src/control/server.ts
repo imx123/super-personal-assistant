@@ -11,7 +11,7 @@ import { MEMORY_SEARCH_LIMIT } from '../memory/retriever.ts'
 import { SOURCE_REF_KINDS, sourceRefKindOf, type SourceRefInput, type SourceRefKind } from '../memory/memory-scope.ts'
 import { packagePath } from '../infra/paths.ts'
 import { ROUTER_ATTACHMENT_BYTES, ROUTER_ATTACHMENT_COUNT, WORKER_REPORT_STATES,
-  type NodeEvent, type RouterModel, type RouterTextAttachment } from '../shared/protocol.ts'
+  type ArtifactRef, type NodeEvent, type RouterModel, type RouterTextAttachment } from '../shared/protocol.ts'
 import { SessionTokenError } from '../shared/session-token.ts'
 import { DeploymentError, type DeploymentScope, type DeploymentSettings } from '../shared/deployment.ts'
 import { CONSOLE_BUNDLE, CONSOLE_CSP, ConsoleAssets } from './console-assets.ts'
@@ -450,6 +450,39 @@ function parseWorkerReport(value: unknown): WorkerReport {
 
 /** The client status a refused tool call maps onto. */
 const TOOL_STATUS: Record<ToolCallErrorCode, number> = { unauthenticated: 401, forbidden: 403, invalid: 400 }
+
+/**
+ * The file references a report names, read as data and bounded.
+ *
+ * They arrive from a node, so they are read and not believed: the shape is checked, the list is bounded, and the
+ * control plane checks the rest — the node has to be the one the Assignment runs on, and the name has to stay inside the
+ * Assignment's own workspace.
+ */
+function parseArtifactRefs(value: unknown): ArtifactRef[] | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value)) throw new HttpError(400, 'artifacts must be an array')
+  if (value.length > 20) throw new HttpError(400, 'artifacts may name at most 20 files')
+  const refs: ArtifactRef[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw new HttpError(400, 'an artifact must be an object')
+    }
+    const ref = entry as Record<string, unknown>
+    const sizeBytes = ref.sizeBytes
+    if (typeof sizeBytes !== 'number' || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
+      throw new HttpError(400, 'artifact.sizeBytes must be a whole number of bytes')
+    }
+    refs.push({
+      nodeId: stringValue(ref.nodeId, 'artifact.nodeId', true)!,
+      logicalWorkspaceKey: typeof ref.logicalWorkspaceKey === 'string' ? ref.logicalWorkspaceKey.trim() : '',
+      relativePath: stringValue(ref.relativePath, 'artifact.relativePath', true)!,
+      sizeBytes,
+      sha256: stringValue(ref.sha256, 'artifact.sha256', true)!,
+      updatedAt: stringValue(ref.updatedAt, 'artifact.updatedAt', true)!,
+    })
+  }
+  return refs
+}
 
 /**
  * Run one scheduler call and turn its refusal into a status the client can read.
@@ -1897,8 +1930,12 @@ export class ControlPlaneServer {
     if (method === 'POST' && url.pathname === '/v1/tools/router/dispatch') {
       this.control.requireTool(claims.sid, 'control_router_dispatch', 'router', callId)
       const body = await readJson(req)
+      // The node is optional: without it the work runs on the primary node. With it, the Router has to prove that the
+      // person named that node, and the control plane checks the proof itself.
       const result = this.control.routerDispatch(claims.sid, text(body.requestId),
-        stringValue(body.title, 'title', true)!, stringValue(body.goal, 'goal', true)!)
+        stringValue(body.title, 'title', true)!, stringValue(body.goal, 'goal', true)!,
+        body.targetNodeId === undefined ? undefined : text(body.targetNodeId),
+        body.targetNodeQuote === undefined ? undefined : text(body.targetNodeQuote))
       return json(res, 200, result)
     }
 
@@ -1951,8 +1988,9 @@ export class ControlPlaneServer {
       // them against the ledger of the injection it wrote itself, so a name that was never in front of this task counts
       // for nothing.
       const appliedMemoryIds = parseAppliedMemoryIds(body.appliedMemoryIds)
+      const artifacts = parseArtifactRefs(body.artifacts)
       const ticket = this.control.workerReport(claims.sid, ticketId, assignmentId, parseWorkerReport(body.report), callKey,
-        callId, appliedMemoryIds)
+        callId, appliedMemoryIds, artifacts)
       return json(res, 200, { ticket })
     }
 

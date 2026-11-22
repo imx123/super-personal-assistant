@@ -8,6 +8,7 @@
 - 控制台的 `/console#/memory` 提供实时状态、持久事件历史和长期记忆。操作员可审核候选、按作用域检索、查看来源、编辑、置顶或永久删除；只读密钥用于查看。Router、PM 与 Worker 在授权范围内使用记忆，控制面在相关工单完成或审核通过后核对实际采用证据。 [三域记忆契约](docs/023-phase5-memory-contract.zh-CN.md) · [上下文与治理](docs/025-phase5-context-and-governance.zh-CN.md)
 - 永久删除清除运行库里的正文、同作用域同内容的关联副本和索引，不留指纹。原有工单、会话和旧备份遵循各自保留规则。从原始来源重新提取时，系统分配新记忆 ID。 [已批准的 Phase 5 规范](docs/roadmap/NEXT_PHASE5_MEMORY_SUPPLEMENT_v1.0.md)
 - 外部订阅的群聊与短信关键词验收使用合成事件。双 Windows/Tailscale、后端适配与多节点执行由 `feat/multi-node` 负责。 [外部订阅记录](docs/roadmap/PHASE3_5_EXECUTION_LOG.md#p4-4) · [跨设备计划](docs/roadmap/MULTI_NODE_PLAN_v1.1.md)
+- `feat/multi-node` 的 F-2 已接通静态节点清单与选路：部署用 `SUPERAGENT_NODES` 列出节点，人用 `@node:<nodeId>` 点名设备，独立工单固定在它选中的那台机器上。单节点部署不变。 [多节点部署与选路](docs/026-multi-node.zh-CN.md)
 
 ## 2. 启动与复验
 

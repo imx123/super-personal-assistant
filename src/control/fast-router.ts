@@ -44,6 +44,13 @@ export type FastRouteOutcome =
   | 'escalate'
   /** The message is a question or a conversation; the Router answers it as usual. */
   | 'ordinary_reply'
+  /**
+   * The message names a device and the device cannot be used.
+   *
+   * It is its own outcome and never an escalation: an unknown, an offline, an ambiguous or a conflicting device is
+   * refused with the reason, and the message is not carried to another machine behind the person's back.
+   */
+  | 'refused'
 
 /**
  * Where the message is on its way, as the control plane knows it.
@@ -107,6 +114,10 @@ export interface FastRouteDecision {
   goal?: string
   /** The text that would really be delivered to a Worker or a PM. */
   instruction?: string
+  /** The node the work is to run on, when the person named one. */
+  targetNodeId?: string
+  /** The name of that node, as the console shows it. */
+  targetNodeName?: string
 }
 
 /** One Ticket of this control plane, as the rules read it. */
@@ -133,12 +144,31 @@ export interface FastRouteProject {
   status: string
 }
 
+/**
+ * One node of this control plane, as the rules read it.
+ *
+ * The node is a fact of the deployment, and whether it may be reached right now is a fact of this moment: a node that is
+ * asleep today may be there tomorrow, and neither fact is written down anywhere.
+ */
+export interface FastRouteNode {
+  /** The node's own id; it is what `@node:<id>` names. */
+  nodeId: string
+  /** The name a person reads. */
+  displayName: string
+  /** Whether this node is the primary one. */
+  isPrimary: boolean
+  /** Whether the node may be reached right now. */
+  online: boolean
+}
+
 /** The authoritative facts the rules read. */
 export interface FastRouteFacts {
   /** Every Ticket this control plane holds. */
   tickets: readonly FastRouteTicket[]
   /** Every Project this control plane manages. */
   projects: readonly FastRouteProject[]
+  /** Every node this control plane may talk to; absent in a control plane without a node list. */
+  nodes?: readonly FastRouteNode[]
 }
 
 /**
@@ -634,6 +664,87 @@ function decide(outcome: FastRouteOutcome, reason: string, detail: string, confi
 }
 
 /**
+ * A decision that refuses the message.
+ *
+ * It is not an escalation: the message named a device, and the device cannot be used. Escalating would hand the message
+ * to the model, and the model would dispatch it somewhere else — a silent fallback to another machine, which is exactly
+ * what a named device must never cause.
+ */
+function refuse(reason: string, detail: string): FastRouteDecision {
+  return { outcome: 'refused', stage: 'failed', confidence: 1, reason, detail }
+}
+
+/**
+ * The device tag a person writes: `@node:<nodeId>`.
+ *
+ * The tag names a node of this control plane and nothing else. A name that is not a node id at all — an empty one, one
+ * with a path in it, one with a character a node id may not carry — is not a device, and it is refused rather than
+ * guessed at.
+ *
+ * The name is read as the longest run of characters a node id may carry, and the tag has to *end* there: a name that runs
+ * into a path (`@node:../etc`), a name that is a path segment of its own (`@node:..`) and a name that is not a node id
+ * at all are all malformed. The character right after the tag decides the rest: punctuation and whitespace end the tag
+ * and are perfectly ordinary, a path separator does not.
+ */
+const NODE_MENTION = /@node:([A-Za-z0-9._-]*)/g
+
+/** The name a node id may carry. */
+const NODE_ID = /^[A-Za-z0-9._-]{1,64}$/
+
+/** What the message said about the device it names. */
+type NodeMention =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'invalid'; readonly detail: string }
+  | { readonly kind: 'ambiguous'; readonly nodeIds: readonly string[] }
+  | { readonly kind: 'unknown'; readonly nodeId: string }
+  | { readonly kind: 'offline'; readonly nodeId: string }
+  | {
+    readonly kind: 'named'
+    readonly nodeId: string
+    readonly node: FastRouteNode
+    readonly at: number
+    readonly length: number
+  }
+
+/**
+ * The device the message names, and what may be done with it.
+ *
+ * The tag is read from the person's own words: a tag inside a quotation is content, not an order. Several tags that name
+ * different nodes are an ambiguity and not a choice, and a node that is not there or that is asleep is refused with the
+ * reason — the work waits for its machine, and it is never carried to another one.
+ */
+function findNodeMention(raw: string, facts: FastRouteFacts): NodeMention {
+  const spans = quotedSpans(raw)
+  const found = new Map<string, { at: number; length: number }>()
+  for (const match of raw.matchAll(NODE_MENTION)) {
+    const at = match.index ?? 0
+    const text = match[0]
+    if (insideQuote(spans, { index: at, length: text.length })) continue
+    const id = match[1] ?? ''
+    const after = raw[at + text.length] ?? ''
+    // The tag may not run into a path: a separator right after it means the tag named a place and not a node.
+    if (after === '/' || after === '\\') {
+      return { kind: 'invalid', detail: `消息里的 ${text}${after} 是一个路径，不是一个节点标识。` }
+    }
+    // A name that is a path segment of its own, or that carries one, is not a node id: it is a place.
+    if (id.includes('..')) {
+      return { kind: 'invalid', detail: `消息里的 ${text} 是一个路径，不是一个节点标识。` }
+    }
+    if (!NODE_ID.test(id)) {
+      return { kind: 'invalid', detail: '消息里的 @node: 标签没有写明一个节点。' }
+    }
+    found.set(id, { at, length: text.length })
+  }
+  if (found.size === 0) return { kind: 'none' }
+  if (found.size > 1) return { kind: 'ambiguous', nodeIds: [...found.keys()] }
+  const [nodeId, place] = [...found.entries()][0]!
+  const node = (facts.nodes ?? []).find(item => item.nodeId === nodeId)
+  if (node === undefined) return { kind: 'unknown', nodeId }
+  if (!node.online) return { kind: 'offline', nodeId }
+  return { kind: 'named', nodeId, node, at: place.at, length: place.length }
+}
+
+/**
  * The rule that reads one message against the authoritative facts.
  *
  * It never writes anything and never calls anything: it returns what the words ask for and how sure it is, and the control
@@ -644,9 +755,40 @@ export function fastRoute(text: string, facts: FastRouteFacts): FastRouteDecisio
   if (raw === '') return decide('ordinary_reply', 'empty_message', '这条消息没有内容。', 0)
   const command = stripQuoted(raw)
   if (command.trim() === '') return decide('ordinary_reply', 'quoted_text', '命令只在引号里，是引用的内容而不是指令。', 0)
+
+  // The device the person names is read before anything else: a message that names a machine is a message about that
+  // machine, and a rule that picked another target would act on the wrong one. A device that cannot be used is refused
+  // here and never carried to another machine.
+  const mention = findNodeMention(raw, facts)
+  if (mention.kind === 'invalid') return refuse('invalid_node', mention.detail)
+  if (mention.kind === 'ambiguous') {
+    return refuse('ambiguous_node', `消息里点了 ${mention.nodeIds.join('、')} 两个节点，快路由不猜。`)
+  }
+  if (mention.kind === 'unknown') return refuse('unknown_node', `消息里的节点 ${mention.nodeId} 不在这个控制面里。`)
+  if (mention.kind === 'offline') return refuse('node_offline', `节点 ${mention.nodeId} 现在离线，这条消息不投递。`)
+
   if (hasNegation(command)) return decide('ordinary_reply', 'negation', '消息里有否定或取消的意思，不由快路由执行。', 0)
 
   const targets = findTargets(raw, facts)
+  if (mention.kind === 'named') {
+    // A device and a target of this control plane are two different things to act on: the message would say where the
+    // work runs and what it is about, and the two do not agree.
+    if (targets.length > 0) {
+      return refuse('conflicting_node', '消息里既点了节点又点了工单或项目，快路由不猜。')
+    }
+    // The tag itself is not part of the task: the goal is the person's own words without it.
+    const without = raw.slice(0, mention.at) + raw.slice(mention.at + mention.length)
+    const task = standaloneTask(stripQuoted(without), without)
+    if (task === undefined) return refuse('node_without_task', '消息点了节点，但没有说清要做什么。')
+    if (task.outcome !== 'standalone_ticket') return task
+    return {
+      ...task,
+      reason: 'explicit_node',
+      detail: `消息点名了节点「${mention.node.displayName}」，这张独立工单就在那台机器上跑。`,
+      targetNodeId: mention.nodeId,
+      targetNodeName: mention.node.displayName,
+    }
+  }
   if (targets.length > 1) return decide('escalate', 'multiple_targets', '消息里出现了多个目标，快路由不猜。', 0)
   if (targets.length === 1) return routeTarget(targets[0]!, raw, facts)
 

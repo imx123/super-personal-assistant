@@ -15,6 +15,7 @@ import type { NodePort } from '../shared/protocol.ts'
 import { DeploymentError, DeploymentSettings } from '../shared/deployment.ts'
 import { ControlPlane, type ControlPlaneOptions } from './control-plane.ts'
 import { HttpNodePort } from './http-node.ts'
+import { configuredNodes, NodeRegistry } from './node-registry.ts'
 import { ControlPlaneServer, type ControlPlaneServerOptions } from './server.ts'
 import { DEFAULT_AUDIT_DAYS, DEFAULT_EVENT_DAYS, DEFAULT_EVENT_ROWS } from './console-store.ts'
 
@@ -364,7 +365,6 @@ export async function startControlPlane(options: ControlPlaneStartOptions = {}):
   const deployment = deploymentSettings(base, () => hasSessions())
   const env = { ...deployment.control.active, ...deployment.node.overrides }
   const token = required(env, 'SUPERAGENT_CONTROL_TOKEN')
-  const nodeId = env.SUPERAGENT_NODE_ID ?? 'local'
   const root = env.SUPERAGENT_NODE_ROOT ?? join(process.cwd(), '.superagent-control')
   const dbPath = env.SUPERAGENT_CONTROL_DB ?? join(root, 'control.sqlite')
   // The console's own file: the event log with a sequence of its own and the audit trail. It sits beside the domain's
@@ -393,14 +393,33 @@ export async function startControlPlane(options: ControlPlaneStartOptions = {}):
   const streamInterval = streamIntervalSeconds(env)
 
   const nodeUrl = env.SUPERAGENT_NODE_URL
-  const node: NodePort = options.node ?? (nodeUrl
-    ? new HttpNodePort({ url: nodeUrl, token: required(env, 'SUPERAGENT_NODE_TOKEN'), nodeId })
-    : new FakeNode({ nodeId, root: workspaceRoot }))
+  // The nodes of the deployment. A static node list is the whole truth when it is given; the older single-node
+  // configuration stays exactly as it was, and a deployment that names neither has the in-process fake node.
+  const configured = configuredNodes(env)
+  // The registry is built before the kernel, and the kernel's own facts are read through a holder: a node that
+  // reconnects is a fact the kernel owns, and the registry only reports it.
+  const holder: { control?: ControlPlane; registry?: NodeRegistry } = {}
+  const registry = configured.nodes.length === 0 ? undefined : new NodeRegistry({
+    nodes: configured.nodes,
+    onReconnect: nodeId => {
+      if (nodeId !== holder.registry?.primaryNodeId) return
+      holder.control?.nodeReconnected()
+      void holder.control?.heartbeat().catch(() => {})
+    },
+  })
+  holder.registry = registry
+  const nodeId = registry ? registry.primaryNodeId : (env.SUPERAGENT_NODE_ID ?? 'local')
+  const node: NodePort = options.node ?? (registry
+    ? registry.portFor(nodeId)!
+    : nodeUrl
+      ? new HttpNodePort({ url: nodeUrl, token: required(env, 'SUPERAGENT_NODE_TOKEN'), nodeId })
+      : new FakeNode({ nodeId, root: workspaceRoot }))
   // The daily memory inspection: when it runs and whether it runs at all.
   const memoryMaintenanceSchedule = memoryMaintenance(env)
   // The knobs of the recall: the relevance floor and the weights the deployment ranked its memories with.
   const retrieval = memoryRetrieval(env)
   const controlOptions: ControlPlaneOptions = { dbPath, consoleDbPath, nodeId, node, secret: token, workspaceRoot,
+    ...(registry === undefined ? {} : { nodes: registry }),
     reconcileIntervalMs: reconcileIntervalMs(env),
     memoryMaintenanceEnabled: memoryMaintenanceSchedule.enabled,
     memoryMaintenanceMinuteOfDay: memoryMaintenanceSchedule.minuteOfDay,
@@ -418,6 +437,7 @@ export async function startControlPlane(options: ControlPlaneStartOptions = {}):
     ...(denialFuse === undefined ? {} : { denialFuseLimit: denialFuse }),
     ...(streamInterval === undefined ? {} : { streamIntervalSeconds: streamInterval }) }
   const control = new ControlPlane(controlOptions)
+  holder.control = control
   hasSessions = () => control.sessions.size !== 0
   // The viewer token is optional: unset (or empty), the API keeps exactly the single-token behaviour it always had.
   const serverOptions: ControlPlaneServerOptions = { token, host, consoleDir, deployment,
@@ -429,14 +449,18 @@ export async function startControlPlane(options: ControlPlaneStartOptions = {}):
     const api = new ControlPlaneServer(control, serverOptions)
     server = api
     // A node can restart between two heartbeats, so the reopened stream is the only warning that its in-memory Sessions
-    // may be gone. Rotate the generation first (so the next delivery re-ensures), then refresh the liveness fact.
-    if (node instanceof HttpNodePort) {
+    // may be gone. Rotate the generation first (so the next delivery re-ensures), then refresh the liveness fact. With a
+    // registry of several nodes the registry owns that hook, because every node has a stream of its own.
+    if (registry === undefined && node instanceof HttpNodePort) {
       node.onReconnect = () => {
         control.nodeReconnected()
         void control.heartbeat().catch(() => {})
       }
     }
     await control.registerNode()
+    // The secondary nodes are registered after the primary answered: a node that is asleep does not hold the startup up,
+    // and the registry keeps trying it on its own rhythm.
+    await registry?.startSecondary()
     // Registration is the fail-fast gate; from here liveness is kept current by a beat the kernel owns and `close` clears.
     if (options.heartbeatMs !== 0) control.startHeartbeat(options.heartbeatMs)
     // The orphan reconciliation runs on its own only when the deployment asks for it; the console can always run it by hand.
@@ -463,12 +487,14 @@ export async function startControlPlane(options: ControlPlaneStartOptions = {}):
         // in flight is finished and written down; the kernel closes last, and it is what closes the database.
         await api.close().catch(() => {})
         await control.stopScheduler().catch(() => {})
+        registry?.close()
         await control.close().catch(() => {})
       },
     }
   } catch (error) {
     // Fail closed: no API listener and no held database lock behind a process that could not register.
     await server?.close().catch(() => {})
+    registry?.close()
     await control.close().catch(() => {})
     throw error
   }

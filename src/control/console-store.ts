@@ -163,6 +163,8 @@ export interface FastRouteRow {
   targetId: string
   /** The title of the target. */
   targetTitle: string
+  /** The node the work is to run on, when the person named one; empty when it runs on the primary node. */
+  targetNodeId: string
   /** The Ticket the work landed in, when one was created or addressed. */
   ticketId: string
   /** The Worker Session of that Ticket, when it is known. */
@@ -374,7 +376,7 @@ CREATE TABLE IF NOT EXISTS fast_route (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   request_id TEXT NOT NULL UNIQUE, at TEXT NOT NULL, text TEXT NOT NULL,
   outcome TEXT NOT NULL, stage TEXT NOT NULL, confidence INTEGER NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL,
-  target_kind TEXT NOT NULL, target_id TEXT NOT NULL, target_title TEXT NOT NULL,
+  target_kind TEXT NOT NULL, target_id TEXT NOT NULL, target_title TEXT NOT NULL, target_node_id TEXT NOT NULL DEFAULT '',
   ticket_id TEXT NOT NULL, session_id TEXT NOT NULL, ticket_title TEXT NOT NULL, ticket_goal TEXT NOT NULL,
   error TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS fast_route_stage ON fast_route(stage, seq);
@@ -429,6 +431,7 @@ export class ConsoleStore {
       chmodSync(path, 0o600)
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;')
       this.db.exec(SCHEMA)
+      this.migrate()
       this.sequence = this.readSequence()
     } catch (error) {
       this.db.close()
@@ -438,6 +441,21 @@ export class ConsoleStore {
 
   /** Close the file; a closed store throws on every later call, which is how a closed control plane behaves. */
   close(): void { this.db.close() }
+
+  /**
+   * Bring a table of an earlier shape to the shape this store expects.
+   *
+   * The file is the control plane's own, and it only changes where this coordination has run before: a file that predates
+   * a column gets it, so an upgrade keeps its rows instead of losing them. The column is added with its default, so the
+   * rows that are already there stay exactly as they were.
+   */
+  private migrate(): void {
+    const columns = this.db.prepare('PRAGMA table_info(fast_route)').all() as Record<string, unknown>[]
+    if (columns.length === 0) return
+    const known = new Set(columns.map(column => String(column.name ?? '')))
+    if (known.has('target_node_id')) return
+    this.db.exec("ALTER TABLE fast_route ADD COLUMN target_node_id TEXT NOT NULL DEFAULT ''")
+  }
 
   writeTransaction<T>(work: () => T): T {
     this.db.exec('BEGIN IMMEDIATE')
@@ -795,18 +813,18 @@ export class ConsoleStore {
   addFastRoute(row: Omit<FastRouteRow, 'seq'>): FastRouteRow {
     this.db.prepare('INSERT OR IGNORE INTO fast_route'
       + ' (request_id, at, text, outcome, stage, confidence, reason, detail,'
-      + ' target_kind, target_id, target_title, ticket_id, session_id, ticket_title, ticket_goal, error)'
-      + ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      + ' target_kind, target_id, target_title, target_node_id, ticket_id, session_id, ticket_title, ticket_goal, error)'
+      + ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(row.requestId, row.at, row.text, row.outcome, row.stage, row.confidence, row.reason, row.detail,
-        row.targetKind, row.targetId, row.targetTitle, row.ticketId, row.sessionId, row.ticketTitle, row.ticketGoal,
-        row.error)
+        row.targetKind, row.targetId, row.targetTitle, row.targetNodeId, row.ticketId, row.sessionId, row.ticketTitle,
+        row.ticketGoal, row.error)
     return this.fastRoute(row.requestId)!
   }
 
   /** The row of one routing, when the file still holds it. */
   fastRoute(requestId: string): FastRouteRow | undefined {
     const row = this.db.prepare('SELECT seq, request_id, at, text, outcome, stage, confidence, reason, detail,'
-      + ' target_kind, target_id, target_title, ticket_id, session_id, ticket_title, ticket_goal, error'
+      + ' target_kind, target_id, target_title, target_node_id, ticket_id, session_id, ticket_title, ticket_goal, error'
       + ' FROM fast_route WHERE request_id = ?')
       .get(requestId)
     return row === undefined ? undefined : this.fastRouteRow(row)
@@ -822,8 +840,8 @@ export class ConsoleStore {
     const limit = Math.max(1, Math.min(Math.trunc(options.limit ?? 50), 200))
     const order = options.newest === true ? 'DESC' : 'ASC'
     const rows = this.db.prepare('SELECT seq, request_id, at, text, outcome, stage, confidence, reason, detail,'
-      + ' target_kind, target_id, target_title, ticket_id, session_id, ticket_title, ticket_goal, error FROM fast_route'
-      + ` ORDER BY seq ${order} LIMIT ?`).all(limit)
+      + ' target_kind, target_id, target_title, target_node_id, ticket_id, session_id, ticket_title, ticket_goal, error'
+      + ` FROM fast_route ORDER BY seq ${order} LIMIT ?`).all(limit)
     return rows.map(row => this.fastRouteRow(row))
   }
 
@@ -851,7 +869,7 @@ export class ConsoleStore {
    */
   fastRoutesOfTicket(ticketId: string): FastRouteRow[] {
     const rows = this.db.prepare('SELECT seq, request_id, at, text, outcome, stage, confidence, reason, detail,'
-      + ' target_kind, target_id, target_title, ticket_id, session_id, ticket_title, ticket_goal, error'
+      + ' target_kind, target_id, target_title, target_node_id, ticket_id, session_id, ticket_title, ticket_goal, error'
       + ' FROM fast_route WHERE ticket_id = ? ORDER BY seq ASC').all(ticketId)
     return rows.map(row => this.fastRouteRow(row))
   }
@@ -1123,7 +1141,8 @@ export class ConsoleStore {
     return { seq: numberOf(row.seq), requestId: stringOf(row.request_id), at: stringOf(row.at), text: stringOf(row.text),
       outcome: stringOf(row.outcome), stage: stringOf(row.stage), confidence: numberOf(row.confidence),
       reason: stringOf(row.reason), detail: stringOf(row.detail), targetKind: stringOf(row.target_kind),
-      targetId: stringOf(row.target_id), targetTitle: stringOf(row.target_title), ticketId: stringOf(row.ticket_id),
+      targetId: stringOf(row.target_id), targetTitle: stringOf(row.target_title),
+      targetNodeId: stringOf(row.target_node_id), ticketId: stringOf(row.ticket_id),
       sessionId: stringOf(row.session_id), ticketTitle: stringOf(row.ticket_title), ticketGoal: stringOf(row.ticket_goal),
       error: stringOf(row.error) }
   }

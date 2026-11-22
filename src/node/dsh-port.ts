@@ -6,6 +6,7 @@
  * backends, each behind its own port, and the control plane sees the same protocol in every case. The DSH adapter lives in
  * `adapters/dsh-backend-adapter.ts`; this module keeps the command mapping, the workspace containment and the envelopes.
  */
+import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { NODE_PROTOCOL_VERSION, type DeliveryEvidence, type NodeCommand, type NodeEvent, type NodePort, type NodeStatus,
@@ -16,6 +17,7 @@ import type { BackendAdapter, BackendEvent } from './adapter.ts'
 import { BackendSessionIndex } from './adapter.ts'
 import { NodeCommandError, validateNodeCommand } from './command-validation.ts'
 import { reviewWorkspace, type ReviewDiffLimits } from './review-diff.ts'
+import { resolveLogicalWorkspace } from './workspace-resolver.ts'
 
 /**
  * The roles a node runs a Session for.
@@ -120,6 +122,14 @@ export class DshNodePort implements NodePort {
    * {@link DshNodePort.sessions}, which is keyed by the whole tuple.
    */
   private readonly sessionMetadata = new Map<string, { projectId: string; role: SessionRole; assignmentId?: string }>()
+  /**
+   * The id of this run of the node.
+   *
+   * It is made once, when the port is made, and it never changes while the port lives: a node that restarts gets a new
+   * port and a new id, and the control plane tells two runs apart by it. A number that repeats after a restart is
+   * therefore a new number and not a replay of an old one.
+   */
+  private readonly bootId = randomUUID()
   /** The single host subscription the port holds while at least one listener is attached. */
   private disposeEvents?: () => void
   private seq = 0
@@ -226,7 +236,11 @@ export class DshNodePort implements NodePort {
       }
 
       case 'worker.create': {
-        const workspace = this.workspaceOf(command.workspace)
+        // The backend the work is bound to: a command that names another one is not carried out by this node.
+        this.checkBackend(command)
+        // The workspace is either the absolute path the control plane sent or a logical key it resolves against this
+        // node's own root: the two machines do not share a directory tree.
+        const workspace = this.workspaceOfCommand(command.workspace, command.logicalWorkspaceKey)
         mkdirSync(workspace, { recursive: true, mode: 0o700 })
         this.workspaces.set(command.projectId, workspace)
         this.sessionMetadata.set(command.sessionId, { projectId: command.projectId, role: 'worker',
@@ -235,7 +249,8 @@ export class DshNodePort implements NodePort {
         // the Session's first message, so an empty one falls back to the profile's.
         await this.adapter.ensureSession({ sessionId: command.sessionId, workspace, title: `Worker ${command.ticketId}`,
           role: 'worker', prompt: command.prompt || command.profile.prompt, profile: command.profile,
-          sessionToken: command.sessionToken, ticketId: command.ticketId, assignmentId: command.assignmentId })
+          sessionToken: command.sessionToken, ticketId: command.ticketId, assignmentId: command.assignmentId,
+          ...(command.logicalWorkspaceKey === undefined ? {} : { logicalWorkspaceKey: command.logicalWorkspaceKey }) })
         break
       }
 
@@ -352,6 +367,21 @@ export class DshNodePort implements NodePort {
     }
   }
 
+  /**
+   * Resolves the workspace of a command that may name a logical key.
+   *
+   * A logical key names a scope under this node's own root, and the resolver refuses a key that climbs out of it, names
+   * a drive or a UNC path, carries a backslash or is not a safe name at all.
+   */
+  private workspaceOfCommand(workspace: string, logicalKey: string | undefined): string {
+    if (logicalKey === undefined || logicalKey === '') return this.workspaceOf(workspace)
+    try {
+      return resolveLogicalWorkspace(this.root, logicalKey)
+    } catch (error) {
+      throw new NodeCommandError('invalid-command', error instanceof Error ? error.message : String(error), { cause: error })
+    }
+  }
+
   subscribe(listener: (event: NodeEvent) => void): () => void {
     this.listeners.add(listener)
     // One backend subscription serves every listener: the first listener attaches it and the last one detaches it.
@@ -395,6 +425,25 @@ export class DshNodePort implements NodePort {
 
   /** The node's live status with the liveness a register or heartbeat command asked for. */
   private status(online: boolean): NodeStatus {
-    return { ...this.adapter.nodeStatus(), nodeId: this.nodeId, online, at: this.now() }
+    // The backend's own id and the boot of this run are the node's own facts: the control plane checks a command's
+    // target against the backend id and tells two runs of the node apart by the boot.
+    return { ...this.adapter.nodeStatus(), nodeId: this.nodeId, backendId: this.adapter.backendId,
+      online, at: this.now(), bootId: this.bootId }
+  }
+
+  /**
+   * The backend a command names, checked against the one this port really runs.
+   *
+   * A command that names another backend is refused rather than carried out by this one: the work of a Ticket is bound
+   * to a backend, and a node that ran it in another one would answer for a Session that does not exist there. A command
+   * that names no backend keeps the older meaning — the node's own backend runs it.
+   */
+  private checkBackend(command: { backendId?: string }): void {
+    const named = command.backendId
+    if (named === undefined || named === '') return
+    if (named !== this.adapter.backendId) {
+      throw new NodeCommandError('invalid-command',
+        `This node runs the backend ${this.adapter.backendId}, not the backend ${named}`)
+    }
   }
 }

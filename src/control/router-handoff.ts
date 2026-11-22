@@ -268,8 +268,7 @@ function refuse(reason: string, detail: string): RouterHandoffVerdict { return {
  * Project, that names two, that only asks, that negates, that reaches into another Project or that asks for a new
  * authority is answered with a reason and not with a delivery.
  */
-export function evaluateRouterHandoff(decision: RouterHandoffDecision, facts: RouterHandoffFacts): RouterHandoffVerdict {
-  const text = facts.text.trim()
+export function evaluateRouterHandoff(decision: RouterHandoffDecision, facts: RouterHandoffFacts): RouterHandoffVerdict {  const text = facts.text.trim()
   // The work: the request has to ask for something to be done.
   const work = handoffWorkIntent(text)
   if (work === 'no_work_instruction') {
@@ -325,4 +324,85 @@ export function evaluateRouterHandoff(decision: RouterHandoffDecision, facts: Ro
   return { allowed: true, reason: 'allowed',
     detail: `本人的请求点名的项目是「${project.title}」，交给它的 PM。`,
     project: { id: project.id, title: project.title }, instruction }
+}
+
+/**
+ * One node of this control plane, as the handoff reads it.
+ *
+ * The node is a fact of the deployment, and its id is what the person's own words have to name.
+ */
+export interface RouterNode {
+  /** The node's own id. */
+  readonly nodeId: string
+  /** The name a person reads. */
+  readonly displayName: string
+}
+
+/** What the handoff read about the request and about the nodes that exist. */
+export interface RouterNodeFacts {
+  /** The person's own words, as they were written. */
+  readonly text: string
+  /** Every node this control plane may talk to. */
+  readonly nodes: readonly RouterNode[]
+}
+
+/**
+ * The verdict of a node the Router named for a dispatch.
+ *
+ * It is allowed only when the person's own words name that node. The proof is the same one the Project handoff uses: the
+ * quote has to be an exact excerpt of the request the person wrote, and it has to name one node and one node only.
+ */
+export interface RouterNodeVerdict {
+  /** Whether the work may run on the named node. */
+  readonly allowed: boolean
+  /** The stable code of the reason; the console words it, the log keeps it. */
+  readonly reason: string
+  /** The reason in words. */
+  readonly detail: string
+  /** The node the work is to run on; absent when the primary node is meant. */
+  readonly nodeId?: string
+}
+
+/** A verdict that refuses, with the reason and the words. */
+function refuseNode(reason: string, detail: string): RouterNodeVerdict {
+  return { allowed: false, reason, detail }
+}
+
+/**
+ * Judge the node a dispatch is to run on.
+ *
+ * The Router may name a node, but it may only do so when the person did: the node is given together with a quote of the
+ * person's own words, the quote has to be part of that very request, and it has to name the requested node and no other.
+ * Without a target the primary node is meant — and a target that is not proven is refused rather than believed.
+ */
+export function evaluateRouterNodeSelection(targetNodeId: string | undefined, targetNodeQuote: string | undefined,
+  facts: RouterNodeFacts): RouterNodeVerdict {
+  const wanted = targetNodeId?.trim() ?? ''
+  const quote = targetNodeQuote?.trim() ?? ''
+  if (wanted === '' && quote === '') {
+    // No target: the primary node is meant, and nothing has to be proven.
+    return { allowed: true, reason: 'allowed', detail: '本人的请求没有点名设备，这张工单在主节点上跑。' }
+  }
+  if (wanted === '' || quote === '') {
+    return refuseNode('node_target_incomplete', '点名设备时要同时给出本人的原话摘录，两样缺一不可。')
+  }
+  const node = facts.nodes.find(item => item.nodeId === wanted)
+  if (node === undefined) {
+    return refuseNode('unknown_node', `这个控制面里没有节点 ${wanted}。`)
+  }
+  // The proof is the person's own words: the quote has to be an exact excerpt of this very request.
+  if (!tracedFromRequest(quote, facts.text)) {
+    return refuseNode('node_quote_not_in_request', '点名设备的原话摘录必须逐字来自本人的这条请求。')
+  }
+  // The quote has to name the node the Router asked for.
+  if (!quote.includes(node.nodeId)) {
+    return refuseNode('node_quote_mismatch', `原话摘录里没有点名节点 ${wanted}。`)
+  }
+  // And it must not name another node: a quote that names two machines is a question, not a choice.
+  const others = facts.nodes.filter(item => item.nodeId !== node.nodeId && quote.includes(item.nodeId))
+  if (others.length > 0) {
+    return refuseNode('ambiguous_node', `原话摘录里点了 ${others.map(item => item.nodeId).join('、')}，先向本人确认是哪台机器。`)
+  }
+  return { allowed: true, reason: 'allowed', nodeId: node.nodeId,
+    detail: `本人的原话点名了节点「${node.displayName}」，这张工单在那台机器上跑。` }
 }

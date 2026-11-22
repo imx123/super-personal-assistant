@@ -7,7 +7,7 @@ import { Store } from '../app/store.ts'
 import { canRetry, currentReview, latestAssignment, pendingReview, pmTicketStatus,
   MandateExceededError, WORK_TOOLS,
   type Assignment, type AssignmentState, type PmTicketStatus, type ProjectProfile, type ProjectReport, type ProjectTicketTask, type Ticket,
-  type TicketInput, type TicketMessageDelivery, type TicketReview, type Trigger, type WorkerReport } from '../core/index.ts'
+  type TicketInput, type TicketMessageDelivery, type TicketReview, type Trigger, type WorkerArtifact, type WorkerReport } from '../core/index.ts'
 import { key } from '../core/ids.ts'
 import { KV, type Key } from '../kv.ts'
 import { EventHistoryService, type EventHistoryPage, type EventHistoryQuery } from '../memory/event-history.ts'
@@ -27,7 +27,7 @@ import { scopeOf, type MemoryCaller, type MemorySourceRecord, type SourceRefInpu
 import { redact } from '../infra/redact.ts'
 import { dataFence } from '../infra/text.ts'
 import { NODE_CAPABILITY_DELIVERY_EVIDENCE, NODE_CAPABILITY_TURN_INTERRUPT, NODE_ERROR_UNSUPPORTED_CAPABILITY, NODE_PROTOCOL_VERSION, NodeRefusalError, NodeUnconfirmedError, PROJECT_GATE_CONDITIONS,
-  GUARD_DENIAL_REASON_CODES, type DeliveryEvidence, type GuardDenialReasonCode, type ProjectGateCondition } from '../shared/protocol.ts'
+  GUARD_DENIAL_REASON_CODES, type ArtifactRef, type BackendKind, type DeliveryEvidence, type GuardDenialReasonCode, type ProjectGateCondition } from '../shared/protocol.ts'
 import type { ConsoleRuntimeSettings, NodeCommand, NodeEvent, NodePort, NodeRegistration, NodeStatus, OperatorStop, ReviewDiffResult, RoleProfile, RouterModel,
   RouterOptions, RouterTextAttachment,
   SessionInspection, SessionRecord, SessionStatus, GuardDenialFacts, ToolFact } from '../shared/protocol.ts'
@@ -48,6 +48,9 @@ import { ExternalSubscriptionError, EventSubscriptionService, type ExternalDispo
 import { asksForAuthority, asksForIrreversible, FAST_ROUTE_MIN_CONFIDENCE, fastRoute, type FastRouteDecision, type FastRouteFacts, type FastRouteOutcome,
   type FastRouteStage, type FastRouteTarget } from './fast-router.ts'
 import { pmReportKey, pmReportMessage, type PmReportFacts } from './pm-report.ts'
+import { NodeBindings, type AssignmentTarget } from './node-bindings.ts'
+import { KNOWN_NODE_BACKENDS } from './node-registry.ts'
+import { SingleNodeDispatch, type NodeDispatch } from './node-dispatch.ts'
 import { SingleNodeResolver, assignmentEpochOf } from './node-resolver.ts'
 import { ReportCoordinator, CoordinationTargetUnavailableError, notificationStateOf, projectReportKindOf,
   type CoordinationDeliveryRow, type CoordinationDeliveryView, type PmProjectReportKind } from './report-coordinator.ts'
@@ -59,7 +62,7 @@ import { evaluateProjectGate, explicitProjectRequest, namedProject,
 import { Reconciler, type ReconcileFinding, type ReconcileResult } from './reconcile.ts'
 import { reportCallKey, reportCallPrefix, reportPayloadHash, type ReportCallRecord } from './report-call.ts'
 import { fenceDiff, PM_REVIEW_DIFF_NOTE, type PmReviewDiff } from './review-diff.ts'
-import { createOnlyRequest, evaluateRouterHandoff, mentionedProjects, readRouterHandoffDecision, RouterHandoffError,
+import { createOnlyRequest, evaluateRouterHandoff, evaluateRouterNodeSelection, mentionedProjects, readRouterHandoffDecision, RouterHandoffError,
   type RouterHandoffDecision, type RouterHandoffProject, type RouterHandoffVerdict } from './router-handoff.ts'
 import { RouterRequests, routerAutoInstructionMessage, routerInstructionMessage, routerProjectBriefMessage,
   routerRequestMessage, routerRequestOf,
@@ -376,7 +379,7 @@ function routerProposalRefusal(proposal: RouterProposal): string {
  */
 function isClaimedOutcome(outcome: string): boolean {
   return outcome === 'existing_ticket' || outcome === 'existing_project_pm' || outcome === 'standalone_ticket'
-    || outcome === 'read_only'
+    || outcome === 'read_only' || outcome === 'refused'
 }
 
 /**
@@ -665,6 +668,14 @@ export interface ControlPlaneOptions {
   consoleAuditDays?: number
   nodeId: string
   node: NodePort
+  /**
+   * The nodes this control plane talks to.
+   *
+   * A deployment with a static node list hands its registry in here; a deployment without one keeps the single node it
+   * always had. The kernel never holds a bare transport of its own: every command goes through this seam, so a Session
+   * that is bound to another machine is reached through the node that owns it.
+   */
+  nodes?: NodeDispatch
   /** HMAC secret used to issue Session tokens; the node only ever sees the token. */
   secret: string
   /** Every project workspace must resolve under this directory. */
@@ -1113,6 +1124,10 @@ export interface FastRouteReceipt {
   detail: string
   /** The target the rule found, when it found one. */
   target?: { kind: string; id: string; title: string }
+  /** The node the work is to run on, when the person named one; absent when it runs on the primary node. */
+  targetNodeId?: string
+  /** The name of that node, as the console shows it. */
+  targetNodeName?: string
   /** The Ticket the work landed in, when one was created or addressed. */
   ticketId?: string
   /** The Worker Session of that Ticket, when it is known. */
@@ -1362,7 +1377,22 @@ export interface ConsoleTicket {
   /** The status a PM reads for it: `open`, `running`, `waiting`, `blocked`, `failed`, `completed`, `stopped` or `archived`. */
   status: PmTicketStatus
   /** Its latest Assignment, the Session it runs in and that Assignment's own last report. */
-  assignment?: { id: string; state: string; sessionId?: string; report?: { state: string; summary: string; at: string } }
+  assignment?: {
+    id: string
+    state: string
+    sessionId?: string
+    /** The node the Assignment runs on, when the control plane pinned one. */
+    nodeId?: string
+    /** The backend inside that node that runs it. */
+    backendId?: string
+    report?: {
+      state: string
+      summary: string
+      at: string
+      /** The files the report named, as the node described them. */
+      artifacts?: { nodeId: string; relativePath: string; sizeBytes: number; sha256: string; updatedAt: string }[]
+    }
+  }
   /** The review of its latest result, when it has one. */
   review?: { id: string; state: string; assignmentId: string; at: string; summary?: string }
   /** The open question a Worker asked a person. */
@@ -1844,6 +1874,24 @@ function safeIdentity(value: unknown): string {
   return trimmed
 }
 
+/**
+ * Whether the name of a file may be kept as a reference.
+ *
+ * It is a name *inside* a workspace: no climbing out with `..`, no absolute path, no drive letter, and no segment that
+ * is empty. A name that breaks one of these is not a reference to anything and is dropped rather than stored.
+ */
+function isSafeArtifactPath(value: string): boolean {
+  if (typeof value !== 'string') return false
+  const name = value.trim()
+  if (name === '' || name.length > 400) return false
+  if (name.includes('\u0000')) return false
+  if (name.includes(':')) return false
+  if (name.startsWith('/') || name.startsWith('\\')) return false
+  if (/^[A-Za-z]:/.test(name)) return false
+  const parts = name.split(/[\\/]/)
+  return parts.every(part => part !== '' && part !== '.' && part !== '..')
+}
+
 /** The role a tool route belongs to, in the words the refusals have always used. */
 function toolRoleLabel(role: 'pm' | 'worker' | 'router' | 'manager'): string {
   if (role === 'pm') return 'PM'
@@ -1959,6 +2007,21 @@ export class ControlPlane {
    * still allowed to run, so a path that skipped it could not invent an answer of its own.
    */
   private readonly resolver: SingleNodeResolver
+  /**
+   * The nodes this control plane talks to.
+   *
+   * Every command that leaves this kernel goes through this seam, and the seam is what knows **which** node a command
+   * belongs to: a Worker that is bound to another machine is reached through the node that owns it, and a command for a
+   * node this control plane does not have is refused instead of being sent somewhere else.
+   */
+  private readonly dispatch: NodeDispatch
+  /**
+   * The bindings of this control plane: the node the Router lives on and the node every Assignment runs on.
+   *
+   * They are written down before anything acts on them, and they are never changed: the Router does not move to another
+   * machine, and an Assignment is not carried to a node that does not hold its files.
+   */
+  private readonly bindings: NodeBindings
   /**
    * The live state: the read-only projection of what this control plane holds right now.
    *
@@ -2238,7 +2301,17 @@ export class ControlPlane {
     // plugin binary never opens it. Its event counter is what makes the control plane's sequence survive a restart.
     let consoleDb: ConsoleStore | undefined
     try {
-      this.store = new Store(options.dbPath)
+      this.store = new Store(options.dbPath, error => {
+        // A fact that could not be written is a diagnostic, never a failed piece of work: the loss is said out loud
+        // instead of being hidden.
+        process.stderr.write(`superagent control-plane store write failed: ${messageOf(error)}\n`)
+      })
+      // The bindings live in this control plane's own file: the node the Router lives on and the node every Assignment
+      // runs on are facts of the deployment, and they are written down before anything acts on them.
+      this.bindings = new NodeBindings(this.store, { now: () => this.now() })
+      // The seam every command goes through. A deployment without a static node list keeps the one node it always had.
+      this.dispatch = options.nodes ?? new SingleNodeDispatch(options.node, options.nodeId, CONTROL_BACKEND,
+        () => this.nodes.get(options.nodeId))
       // The trust of the node starts a new generation: this control plane cannot prove that the connection it had before
       // is still there, so it never claims to trust a node it did not register itself.
       this.trustEpoch = this.advanceTrustEpoch(this.nodeGeneration)
@@ -2385,6 +2458,10 @@ export class ControlPlane {
         },
         inputText: input => this.inputText(input),
         workerSessionId: (_ticketId, assignmentId) => this.workerSessionFor(assignmentId),
+        // The Worker of an Assignment is launched once the transaction that created the Assignment has settled: the
+        // Assignment's target is written in that transaction, and a Worker that started before it was written down would
+        // find no target and fall back to the primary node.
+        deferLaunch: run => { this.store.afterCommit(run) },
       })
       this.executor = executor
       this.domain = createKernelDomain(this.store, options.now, executor,
@@ -2398,13 +2475,20 @@ export class ControlPlane {
         nodeId: options.nodeId,
         backendId: 'dsh',
         session: sessionId => this.sessions.get(sessionId),
-        nodeStatus: () => this.nodes.get(options.nodeId),
+        nodeStatus: (nodeId?: string) => this.nodes.get(nodeId ?? options.nodeId),
         ticket: ticketId => this.store.tickets.get(ticketId),
         ticketOfAssignment: assignmentId => this.ticketOfAssignment(assignmentId),
         project: projectId => this.store.projects.get(projectId),
         routerSessionId: () => ROUTER_SESSION_ID,
         nodeTrustEpoch: () => this.trustEpoch,
         sessionLifecycleEpoch: sessionId => this.sessionLifecycleEpoch(sessionId),
+        // The nodes of this control plane: a Session of another machine of the same control plane is reached through
+        // that machine, and a Session of a node it does not have is not its own.
+        nodeIdOfSession: sessionId => this.nodeOfSession(sessionId),
+        backendIdOfSession: sessionId => this.backendOfSession(sessionId),
+        targetOfAssignment: assignmentId => this.bindings.target(assignmentId),
+        hasNode: nodeId => this.dispatch.portFor(nodeId) !== undefined,
+        liveNodeSnapshots: () => this.dispatch.snapshots(),
       })
       // The live state: a read-only projection over the records this kernel already holds. It asks the resolver for the
       // node snapshots and reads the rest from the Store, so it never writes, never calls a model and never reaches the
@@ -2418,6 +2502,7 @@ export class ControlPlane {
         projects: () => this.store.projects.list(),
         plans: () => this.scheduler.listPlans(),
         routerSessionId: () => ROUTER_SESSION_ID,
+        nodeIdOfAssignment: assignmentId => this.bindings.target(assignmentId)?.nodeId,
       })
       // The coordination of the reports: its records live in this control plane's own file, in the same transaction as
       // the reports they are about.
@@ -2546,7 +2631,9 @@ export class ControlPlane {
         },
       })
       this.loadSessions()
-      this.unsubscribe = options.node.subscribe(event => { this.receive(event) })
+      // Every node's own stream is read here: the events of two nodes are told apart by the node that sent them, and
+      // neither stream is suppressed because of the other.
+      this.unsubscribe = this.dispatch.subscribe(event => { this.receive(event) })
       // The outbox knows the six kinds now: each of them re-reads its own authority before a delivery is sent again, and
       // rebuilds its own message for that attempt. The registration comes last, because every handler needs the module
       // that owns the work.
@@ -2752,24 +2839,25 @@ export class ControlPlane {
    * spent on it.
    */
   private async askNodeForEvidence(sessionId: string, deliveryKey: string): Promise<DeliveryEvidence> {
-    const node = this.options.node
-    if (!node.evidence) {
-      return { state: 'unknown', reason: 'this transport cannot ask the node about a delivery' }
-    }
+    // The question goes to the node that owns the Session: an answer of another machine is not an answer about this
+    // delivery, and a node that cannot be asked proves nothing.
+    let evidence: DeliveryEvidence
     try {
-      const evidence = await node.evidence(sessionId, deliveryKey)
-      if (evidence.state === 'inbox' || evidence.state === 'consumed_turn') {
-        const record = this.sessions.get(sessionId)
-        // A control plane that is closing does not write: its file is about to be closed.
-        if (!this.closed) {
-          this.memory.confirmInjectionDeliveryByNode({ deliveryId: deliveryKey, sessionId,
-            ...(record === undefined ? {} : { caller: this.memoryReaderCaller(sessionId, record) }) })
-        }
-      }
-      return evidence
+      evidence = await this.evidenceOn(this.nodeOfSession(sessionId), sessionId, deliveryKey)
     } catch {
+      // A transport that fails is a node that cannot answer. The failure never escapes and it never becomes a proof:
+      // the outcome stays unknown, and an unknown outcome is never a licence to send the message again.
       return { state: 'unknown', reason: 'the node could not be asked about this delivery' }
     }
+    if (evidence.state === 'inbox' || evidence.state === 'consumed_turn') {
+      const record = this.sessions.get(sessionId)
+      // A control plane that is closing does not write: its file is about to be closed.
+      if (!this.closed) {
+        this.memory.confirmInjectionDeliveryByNode({ deliveryId: deliveryKey, sessionId,
+          ...(record === undefined ? {} : { caller: this.memoryReaderCaller(sessionId, record) }) })
+      }
+    }
+    return evidence
   }
 
   /**
@@ -2847,10 +2935,22 @@ export class ControlPlane {
    * Registration has no effect beyond reporting that status, so repeating it stays harmless.
    */
   async registerNode(registration: Partial<Pick<NodeRegistration, 'version' | 'capabilities'>> = {}): Promise<void> {
-    const value: NodeRegistration = { protocolVersion: NODE_PROTOCOL_VERSION, nodeId: this.options.nodeId, backend: 'dsh',
+    // The backend the Router's node really runs: a deployment that configured another one says so here, and the node
+    // checks the command's own target against the backend it holds.
+    const backend = (KNOWN_NODE_BACKENDS as readonly string[]).includes(this.dispatch.primaryBackendId)
+      ? this.dispatch.primaryBackendId as BackendKind : 'dsh'
+    const value: NodeRegistration = { protocolVersion: NODE_PROTOCOL_VERSION, nodeId: this.options.nodeId, backend,
       version: registration.version ?? this.version, ...(registration.capabilities ? { capabilities: registration.capabilities } : {}) }
-    await this.options.node.send({ ...this.base(this.uniqueKey('node-register', this.options.nodeId)), type: 'node.register',
-      registration: value })
+    // The Router's binding is checked before the node is touched: a deployment that names another node for the Router is
+    // refused here, and the Router's own session is never moved to another machine.
+    this.assertRouterBinding()
+    // The registration goes to the node the Router lives on. A node that does not answer stops the startup: a control
+    // plane without its own node could not serve its Router.
+    const registered = await this.dispatch.register(this.dispatch.primaryNodeId, value)
+    if (!registered.ok) {
+      throw new SessionEnsureError(`The node ${this.dispatch.primaryNodeId} could not be reached: `
+        + `${registered.reason ?? 'the node did not answer'}`)
+    }
     // The node is there: the deliveries a previous run left open can be looked at now, and only now.
     await this.recoverReportDeliveries()
     await this.recoverDenials()
@@ -2914,6 +3014,17 @@ export class ControlPlane {
   }
 
   /**
+   * The Router's binding, checked against the configuration.
+   *
+   * The Router lives on one node for good. The first start writes that binding down, and every later start has to find
+   * the same node and the same backend: a deployment that names another one is a configuration conflict, and it is
+   * reported before the Router is touched — the Router's session is never silently moved to another machine.
+   */
+  private assertRouterBinding(): void {
+    this.bindings.bindRouter(this.dispatch.primaryNodeId, this.dispatch.primaryBackendId)
+  }
+
+  /**
    * Ask the node for one liveness fact.
    *
    * The kernel records the answer itself instead of waiting for the node's event: a successful beat makes the node
@@ -2924,10 +3035,11 @@ export class ControlPlane {
    * never contradicts it.
    */
   async heartbeat(online = true): Promise<void> {
-    const status: NodeStatus = { nodeId: this.options.nodeId, backend: 'dsh', version: this.version, online,
-      at: this.now(), capabilities: [] }
+    const status: NodeStatus = { nodeId: this.options.nodeId, backend: this.backendKindOfNode(this.dispatch.primaryNodeId),
+      version: this.version, online, at: this.now(), capabilities: [] }
     try {
-      await this.options.node.send({ ...this.base(this.uniqueKey('node-heartbeat', this.options.nodeId)), type: 'node.heartbeat', status })
+      await this.send(this.dispatch.primaryNodeId, { ...this.base(this.uniqueKey('node-heartbeat', this.options.nodeId)),
+        type: 'node.heartbeat', status })
     } catch (error) {
       this.markNodeOffline()
       throw new SessionEnsureError(`The node ${this.options.nodeId} could not be reached: ${
@@ -3243,7 +3355,19 @@ export class ControlPlane {
   }
 
   private defaultNodeStatus(): NodeStatus {
-    return { nodeId: this.options.nodeId, backend: 'dsh', version: this.version, online: true, at: this.now(), capabilities: [] }
+    return { nodeId: this.options.nodeId, backend: this.backendKindOfNode(this.dispatch.primaryNodeId), version: this.version,
+      online: true, at: this.now(), capabilities: [] }
+  }
+
+  /**
+   * The backend a node runs, as the protocol names a backend.
+   *
+   * A backend id the protocol does not know is read as the DSH backend: the boundary that says "a token of another
+   * backend opens nothing" stays the boundary it always was.
+   */
+  private backendKindOfNode(nodeId: string): BackendKind {
+    const id = this.dispatch.backendOf(nodeId) ?? this.dispatch.primaryBackendId
+    return (KNOWN_NODE_BACKENDS as readonly string[]).includes(id) ? id as BackendKind : 'dsh'
   }
 
   /** Record one event this kernel synthesized, so subscribers and the polled history see it exactly like a node fact. */
@@ -3530,9 +3654,11 @@ export class ControlPlane {
    * the rule — this only keeps the console from asking for a refusal it already knows about.
    */
   consoleSessions(): ConsoleSession[] {
-    const interruptible = this.nodeSupportsTurnInterrupt()
     return [...this.sessions.values()].map(record => {
       const refusal = this.sessionDeliveryRefusal(record)
+      // The interrupt belongs to the node of this very Session: a backend of another machine says nothing about this one,
+      // so the console offers the action only where the node can carry it out.
+      const interruptible = this.nodeSupportsTurnInterrupt(record.sessionId)
       const view: ConsoleSession = { ...record, deliverable: refusal === undefined, interruptible }
       if (refusal !== undefined) view.unavailableReason = refusal
       const turn = this.sessionTurns.get(record.sessionId)
@@ -3662,7 +3788,7 @@ export class ControlPlane {
     // Only the first attempt may reuse a stable key: a repeated key is acknowledged by the node without executing it.
     const ensureKey = retry ? this.uniqueKey('router-ensure-confirm', ROUTER_SESSION_ID) : `router-ensure:${ROUTER_SESSION_ID}`
     try {
-      await this.options.node.send({ ...this.base(ensureKey), type: 'router.ensure', sessionId: record.sessionId,
+      await this.send(this.dispatch.primaryNodeId, { ...this.base(ensureKey), type: 'router.ensure', sessionId: record.sessionId,
         workspace: path, profile: ROUTER_PROFILE, sessionToken: token, prompt: ROUTER_PROFILE.prompt })
     } catch (error) {
       // An ensure that failed on an abnormal receipt must not answer with a Session an operator stopped either.
@@ -3718,8 +3844,9 @@ export class ControlPlane {
     // fast-routed and the model sees it as it always did.
     const decision = attachments.length === 0 ? fastRoute(value, this.fastRouteFacts()) : undefined
     // A rule that is not sure enough does not act: the message goes to the Router's own model, and the record says why.
+    // A refusal is not a doubtful rule: it is a certain answer, and it is carried out as one.
     const unsure = decision !== undefined && decision.outcome !== 'ordinary_reply' && decision.outcome !== 'escalate'
-      && decision.confidence < FAST_ROUTE_MIN_CONFIDENCE
+      && decision.outcome !== 'refused' && decision.confidence < FAST_ROUTE_MIN_CONFIDENCE
     const claimed = decision !== undefined && !unsure && decision.outcome !== 'ordinary_reply'
       && decision.outcome !== 'escalate'
     if (!claimed) {
@@ -3811,6 +3938,14 @@ export class ControlPlane {
         ...(ticket.projectId === undefined ? {} : { projectId: ticket.projectId }),
         ended: ticket.ended !== undefined, archived: ticket.archived !== undefined })),
       projects: this.projects().map(project => ({ id: project.id, title: project.title, status: project.status })),
+      // The nodes are read-only facts of this moment: a node that is asleep today is not a fact of tomorrow, and none of
+      // it is written to a long-term memory.
+      nodes: this.dispatch.snapshots().map(snapshot => ({
+        nodeId: snapshot.nodeId,
+        displayName: snapshot.displayName ?? snapshot.nodeId,
+        isPrimary: snapshot.isPrimary,
+        online: snapshot.backends.some(backend => backend.available),
+      })),
     }
   }
 
@@ -3826,8 +3961,15 @@ export class ControlPlane {
       requestId, at, text, outcome: decision.outcome, stage: 'accepted',
       confidence: Math.round(decision.confidence * 100), reason: decision.reason, detail: decision.detail,
       targetKind: decision.target?.kind ?? '', targetId: decision.target?.id ?? '', targetTitle: decision.target?.title ?? '',
+      targetNodeId: decision.targetNodeId ?? '',
       ticketId: '', sessionId: '', ticketTitle: decision.title ?? '', ticketGoal: decision.goal ?? '', error: '',
     })
+  }
+
+  /** The name a node is shown under, as the deployment named it. */
+  private nodeDisplayName(nodeId: string): string {
+    const snapshot = this.dispatch.snapshots().find(item => item.nodeId === nodeId)
+    return snapshot?.displayName ?? nodeId
   }
 
   /**
@@ -3843,6 +3985,11 @@ export class ControlPlane {
   private async executeFastRoute(requestId: string, text: string, decision: FastRouteDecision, at: string):
     Promise<FastRouteStage> {
     try {
+      if (decision.outcome === 'refused') {
+        // The message named a device and the device cannot be used. The refusal is the end of this message: it is not
+        // handed to the Router, because a model that read it would dispatch it to another machine.
+        throw new OperatorError(409, decision.detail)
+      }
       if (decision.outcome === 'standalone_ticket') return await this.dispatchStandaloneTicket(requestId, text, decision, at)
       if (decision.outcome === 'existing_ticket') return await this.continueStandaloneTicket(requestId, text, decision)
       if (decision.outcome === 'read_only') return this.answerReadOnly(requestId, decision)
@@ -3910,7 +4057,10 @@ export class ControlPlane {
     const title = decision.title ?? ''
     const goal = decision.goal ?? ''
     if (title === '' || goal === '') throw new OperatorError(400, 'The request did not say what the task is')
-    this.requireNodeOnline()
+    // The node the work is to run on. The person may have named one; otherwise the primary node is meant. A node that is
+    // not there or that may not be reached is refused: the Ticket waits for its machine and is never carried to another.
+    const target = this.nodeForNewTicket(decision.targetNodeId)
+    this.requireNodeOnline(target.nodeId)
     // The Router owns the Ticket it creates, and that Ticket's Worker reports back to the Router: the Session is ensured
     // here, so the report finds the Router it belongs to. This is a Session, not a model turn — the model only runs when
     // a message is delivered, and this path delivers none.
@@ -3918,7 +4068,7 @@ export class ControlPlane {
     // The request is recorded before the Ticket is created, so the Router may act for this message — and only for it.
     // The request keeps the time it was written: the window it may act in is the one it was given, never a new one.
     const request = this.routerRequests.record(text, requestId, at)
-    const ticketId = this.dispatchStandaloneForRequest(request, title, goal)
+    const ticketId = this.dispatchStandaloneForRequest(request, title, goal, target)
     const ticket = this.requireStandaloneTicket(ticketId)
     const assignment = latestAssignment(ticket)
     const sessionId = assignment === undefined ? undefined : this.workerSessionFor(assignment.id)
@@ -4011,6 +4161,7 @@ export class ControlPlane {
       requestId, at, text, outcome: decision.outcome, stage: decision.outcome === 'escalate' ? 'escalated' : 'model',
       confidence: Math.round(decision.confidence * 100),
       reason: decision.reason, detail: decision.detail, targetKind: '', targetId: '', targetTitle: '',
+      targetNodeId: decision.targetNodeId ?? '',
       ticketId: '', sessionId: '', ticketTitle: '', ticketGoal: '', error: '',
     })
     // The audit trail keeps the escalations: a message that needed the model is a fact about the work. A conversation is
@@ -4035,6 +4186,7 @@ export class ControlPlane {
       ...(target === undefined ? {} : { target }),
       ...(row.ticketTitle === '' ? {} : { title: row.ticketTitle }),
       ...(row.ticketGoal === '' ? {} : { goal: row.ticketGoal }),
+      ...(row.targetNodeId === '' ? {} : { targetNodeId: row.targetNodeId }),
       ...(row.outcome === 'existing_project_pm' ? { instruction: row.text } : {}) }
   }
 
@@ -4052,6 +4204,8 @@ export class ControlPlane {
       outcome: row.outcome as FastRouteOutcome,
       stage: row.stage as FastRouteStage, confidence: row.confidence / 100, reason: row.reason, detail: row.detail,
       ...(row.targetId === '' ? {} : { target: { kind: row.targetKind, id: row.targetId, title: row.targetTitle } }),
+      ...(row.targetNodeId === '' ? {} : { targetNodeId: row.targetNodeId,
+        targetNodeName: this.nodeDisplayName(row.targetNodeId) }),
       ...(row.ticketId === '' ? {} : { ticketId: row.ticketId }),
       ...(row.sessionId === '' ? {} : { sessionId: row.sessionId }),
       ...(session === undefined ? {} : { sessionStatus: session.status }),
@@ -4314,7 +4468,14 @@ export class ControlPlane {
     }
     // The person's own words travel whole; the reference material of the control plane travels beside them, in its own
     // fence. The assembly costs no model turn, so the Router's own turn is the only one this message causes.
-    const message = routerRequestMessage(request, attachments)
+    // The live facts of the machines are part of that prompt and of nothing else: they are facts of this moment, and they
+    // are never written to a long-term memory.
+    const message = routerRequestMessage(request, attachments, this.dispatch.snapshots().map(snapshot => ({
+      nodeId: snapshot.nodeId,
+      displayName: snapshot.displayName ?? snapshot.nodeId,
+      isPrimary: snapshot.isPrimary,
+      online: snapshot.connectionStatus === 'online',
+    })))
     // The message is on its way: the state says so before the node answers, so a restart in the middle leaves an honest
     // record behind instead of a message that looks as if it never left.
     this.consoleStore.updateRouterMessage(entry.id, { state: 'sending', error: '' })
@@ -4449,10 +4610,8 @@ export class ControlPlane {
 
   async routerOptions(): Promise<RouterOptions> {
     try {
-      const node = this.options.node
-      const inspection = node.inspect
-        ? await node.inspect(ROUTER_SESSION_ID, true)
-        : await this.inspectOverProtocol(ROUTER_SESSION_ID, true)
+      // The Router lives on the primary node, and only that node may be asked about it.
+      const inspection = await this.inspectOn(this.dispatch.primaryNodeId, ROUTER_SESSION_ID, true)
       return inspection?.routerOptions ?? { models: [] }
     } catch {
       return { models: [] }
@@ -4513,7 +4672,7 @@ export class ControlPlane {
     return { ...base, session: { sessionId: record.sessionId, status: record.status, workspace: record.workspace,
       updatedAt: record.updatedAt, ...(record.revokedAt === undefined ? {} : { revokedAt: record.revokedAt }),
       ...(turn === undefined ? {} : { currentTurn: turn }),
-      interruptible: this.nodeSupportsTurnInterrupt() } }
+      interruptible: this.nodeSupportsTurnInterrupt(ROUTER_SESSION_ID) } }
   }
 
   /**
@@ -4530,8 +4689,13 @@ export class ControlPlane {
       at: this.now(),
       standaloneTickets: this.consoleStandaloneTickets().map(ticket => ({
         ...ticket,
-        ...(ticket.assignment?.report === undefined ? {} : { assignment: { ...ticket.assignment,
-          report: { ...ticket.assignment.report, summary: ticket.assignment.report.summary.slice(0, 400) } } }),
+        // The summary the Router reads is a summary: the report's own words, cut to what a person may read. The files a
+        // Worker produced are not part of it — the Router reads the state of the work, not the work itself.
+        ...(ticket.assignment?.report === undefined ? {} : { assignment: { id: ticket.assignment.id,
+          state: ticket.assignment.state, ...(ticket.assignment.sessionId === undefined
+            ? {} : { sessionId: ticket.assignment.sessionId }),
+          report: { state: ticket.assignment.report.state, summary: ticket.assignment.report.summary.slice(0, 400),
+            at: ticket.assignment.report.at } } }),
       })),
       projects: projects.map(project => ({
         id: project.id,
@@ -5213,7 +5377,8 @@ export class ControlPlane {
       conditions: record.conditions, modules: record.modules }
   }
 
-  routerDispatch(sessionId: string, requestId: string, title: string, goal: string):
+  routerDispatch(sessionId: string, requestId: string, title: string, goal: string,
+    targetNodeId?: string, targetNodeQuote?: string):
     { ticket: ConsoleTicket; worker?: { sessionId: string; status: string } } {
     this.requireToolSession(sessionId, 'router')
     const request = this.routerRequests.get(requestId)
@@ -5225,7 +5390,21 @@ export class ControlPlane {
     if (dispatched !== undefined && (dispatched.title !== title || dispatched.goal !== goal)) {
       throw new ToolCallError('invalid', 'This request already dispatched a different Ticket')
     }
-    const ticketId = this.dispatchStandaloneForRequest(request, title, goal)
+    // The request already became a Ticket: the node was decided then, and the Ticket keeps it.
+    if (dispatched !== undefined) {
+      return this.routerTicketResult(this.requireStandaloneTicket(dispatched.id))
+    }
+    // The node the work is to run on. The Router may name one, but only when the person did: the proof is the person's
+    // own words, and a name the request does not carry is refused rather than believed.
+    const verdict = evaluateRouterNodeSelection(targetNodeId, targetNodeQuote, {
+      text: request.text,
+      nodes: this.dispatch.snapshots().map(snapshot => ({
+        nodeId: snapshot.nodeId, displayName: snapshot.displayName ?? snapshot.nodeId,
+      })),
+    })
+    if (!verdict.allowed) throw new ToolCallError('invalid', verdict.detail)
+    const target = this.nodeForNewTicket(verdict.nodeId)
+    const ticketId = this.dispatchStandaloneForRequest(request, title, goal, target)
     return this.routerTicketResult(this.requireStandaloneTicket(ticketId))
   }
 
@@ -5237,9 +5416,12 @@ export class ControlPlane {
    * the Trigger carries the request id, so a control plane that was restarted between the two attempts ends up with the
    * same Ticket and not a second one.
    */
-  private dispatchStandaloneForRequest(request: RouterRequest, title: string, goal: string): string {
+  private dispatchStandaloneForRequest(request: RouterRequest, title: string, goal: string,
+    target?: { nodeId: string; backendId: string }): string {
     if (request.dispatchedTicket !== undefined) return request.dispatchedTicket.id
-    this.requireNodeOnline()
+    const nodeId = target?.nodeId ?? this.dispatch.primaryNodeId
+    const backendId = target?.backendId ?? this.dispatch.primaryBackendId
+    this.requireNodeOnline(nodeId)
     const id = request.id
     const trigger: Trigger = { id, source: PROJECT_REQUEST_SOURCE, threads: [{ source: PROJECT_REQUEST_SOURCE, id }],
       actor: { source: PROJECT_REQUEST_SOURCE, id: PROJECT_REQUEST_ACTOR }, human: true, at: request.at,
@@ -5251,12 +5433,57 @@ export class ControlPlane {
       if (!decided.ticketId) throw new ToolCallError('invalid', 'The request did not create a Ticket')
       // The request and the Ticket it became are one fact, written in the transaction that made the Ticket.
       this.durableHistory.recordTrigger({ triggerId: trigger.id, ticketId: decided.ticketId })
+      // The node the Ticket runs on is written down in the same transaction as the Ticket: the work is pinned to its
+      // machine before anything is created on it, and it stays there for every attempt that follows. The Worker's launch
+      // waits for this transaction to settle, so the Worker never looks for a target that is not written down yet.
+      this.pinAssignmentTarget(decided.ticketId, nodeId, backendId)
       return decided.ticketId
     })
     request.dispatchedTicket = { id: ticketId, title, goal }
     this.audit.record({ actor: 'router', kind: 'ticket', action: 'created', targetKind: 'ticket',
       targetId: ticketId, detail: title })
     return ticketId
+  }
+
+  /**
+   * The node a new independent Ticket is to run on.
+   *
+   * The person may name one; otherwise the primary node is meant. A node this control plane does not have and a node that
+   * may not be reached are both refused: the work waits for its machine, and it is never carried to another one.
+   */
+  private nodeForNewTicket(nodeId: string | undefined): { nodeId: string; backendId: string } {
+    if (nodeId === undefined || nodeId === '') {
+      return { nodeId: this.dispatch.primaryNodeId, backendId: this.dispatch.primaryBackendId }
+    }
+    if (this.dispatch.portFor(nodeId) === undefined) {
+      throw new OperatorError(409, `This control plane has no node ${nodeId}; the Ticket was not created`)
+    }
+    if (!this.dispatch.isOnline(nodeId)) {
+      throw new OperatorError(409, `The node ${nodeId} is offline; the Ticket was not created and no other node took it`)
+    }
+    return { nodeId, backendId: this.dispatch.backendOf(nodeId) ?? this.dispatch.primaryBackendId }
+  }
+
+  /**
+   * Pin the Ticket to the node its work runs on, and its current Assignment with it.
+   *
+   * The pin is written in the same transaction as the Ticket, so the work is bound to its machine before anything is
+   * created on it. It is never changed afterwards: a retry, a lost receipt and a restart all find the same node, and the
+   * files of the Ticket stay where they were written.
+   *
+   * The Ticket is the durable owner of that machine and the Assignment is what the console reads. Both are written, and
+   * both are written in the same transaction: a Ticket that was pinned to a machine keeps that machine even when a later
+   * Assignment replaces the first one, and an Assignment that was replaced never carries the Ticket to another node.
+   */
+  private pinAssignmentTarget(ticketId: string, nodeId: string, backendId: string): void {
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined) return
+    const assignment = latestAssignment(ticket)
+    if (assignment === undefined) return
+    const logicalWorkspaceKey = this.logicalWorkspaceOf(ticketId, nodeId)
+    // The Ticket's own target comes first: it is the fact every later Assignment of this Ticket finds again.
+    this.bindings.bindTicketTarget(ticketId, nodeId, backendId, logicalWorkspaceKey)
+    this.bindings.bindTarget(assignment.id, ticketId, nodeId, backendId, logicalWorkspaceKey)
   }
 
   private requireStandaloneTicket(ticketId: string): Ticket {
@@ -5576,10 +5803,21 @@ export class ControlPlane {
     }
     // The token names the node and the backend it was minted for: a token of another node or another backend opens
     // nothing here, so a callback that arrives with the wrong binding never reaches the work it names.
-    if (claims.nodeId !== record.nodeId) {
+    //
+    // **The record and the token must agree about the node.** A record that names another node is a record that changed
+    // under the token — the Session was moved, or the record was corrupted — and the token no longer proves anything
+    // about it. That is an authentication failure, not a work that may not go out: the caller is told the token is not
+    // the Session's own, and the record is left as it is for a person to look at. A record that names no node at all is
+    // a record from before the binding existed, and it keeps the older meaning.
+    if (record.nodeId !== '' && record.nodeId !== claims.nodeId) {
       throw new ToolCallError('unauthenticated', 'The Session token names another node')
     }
-    if (claims.backend !== 'dsh') {
+    // The node the Session really runs on is its binding, and the binding must be the node the token names: a token of
+    // the primary never opens a Session that runs on another machine.
+    if (claims.nodeId !== this.nodeOfSession(claims.sid)) {
+      throw new ToolCallError('unauthenticated', 'The Session token names another node')
+    }
+    if (claims.backend !== this.backendKindOf(record)) {
       throw new ToolCallError('unauthenticated', 'The Session token names another backend')
     }
     // A revoked Session has no authority left, whatever its token says: the revocation is a fact about the Session, not
@@ -5977,9 +6215,12 @@ export class ControlPlane {
       }, timeoutMs)
       timer.unref?.()
       this.pendingReviewDiffs.set(requestId, { projectId, settle })
-      void this.options.node.send({ ...this.base(requestId), type: 'review.diff', projectId }).catch((error: unknown) => {
-        settle({ status: 'failed', reason: `The node refused the review diff: ${redact(messageOf(error)).slice(0, 300)}` })
-      })
+      // The review of a Project's workspace is read on the node that holds that Project: the Project's own node, which
+      // is the primary one.
+      void this.send(this.dispatch.primaryNodeId, { ...this.base(requestId), type: 'review.diff', projectId })
+        .catch((error: unknown) => {
+          settle({ status: 'failed', reason: `The node refused the review diff: ${redact(messageOf(error)).slice(0, 300)}` })
+        })
     })
   }
 
@@ -6324,7 +6565,8 @@ export class ControlPlane {
    * the report and never fails the Worker's own call.
    */
   workerReport(sessionId: string, ticketId: string, assignmentId: string | undefined, report: WorkerReport,
-    callKey?: string, toolCallId?: string, appliedMemoryIds?: readonly string[]): Ticket {
+    callKey?: string, toolCallId?: string, appliedMemoryIds?: readonly string[],
+    artifacts?: readonly ArtifactRef[]): Ticket {
     const record = this.requireToolSession(sessionId, 'worker')
     const own = record.assignmentId
     if (!own) throw new ToolCallError('forbidden', 'This Worker Session has no Assignment')
@@ -6345,7 +6587,12 @@ export class ControlPlane {
     if (!current || current.id !== own) {
       throw new ToolCallError('invalid', `Assignment ${own} is not current for Ticket ${ticketId}`)
     }
-    const payloadHash = reportPayloadHash(ticketId, own, report, appliedMemoryIds ?? [])
+    // The files the report names are facts about this work only when they belong to this Assignment: the node has to be
+    // the one the Assignment runs on, the scope has to be its own, and the name has to stay inside the workspace. A file
+    // that does not is not described at all — the report itself still stands.
+    const files = this.artifactsOf(own, artifacts)
+    const payloadHash = reportPayloadHash(ticketId, own,
+      files.length === 0 ? report : { ...report, artifacts: files }, appliedMemoryIds ?? [])
     const key = callKey !== undefined && callKey.trim() !== ''
       ? reportCallKey(sessionId, own, callKey.trim())
       : undefined
@@ -6364,9 +6611,16 @@ export class ControlPlane {
         || resolved.code === 'MANUALLY_STOPPED' ? 'forbidden' : 'invalid'
       throw new ToolCallError(code, `This Worker Session may not report for ${own}: ${resolved.reason}`)
     }
-    if (resolved.handle.binding.nodeId !== this.options.nodeId || resolved.handle.binding.backendId !== 'dsh') {
+    // The report must be about the Assignment's own target: the node and the backend the Assignment was pinned to are
+    // the ones that may speak for it, and a report of another machine is not a fact about this work.
+    const target = this.bindings.target(own)
+    if (target !== undefined && (resolved.handle.binding.nodeId !== target.nodeId
+      || resolved.handle.binding.backendId !== target.backendId)) {
       throw new ToolCallError('forbidden', 'This Worker Session is not bound to this node and backend')
     }
+    // The files the report names are facts about this work only when they belong to this Assignment: the node has to be
+    // the one the Assignment runs on, the scope has to be its own, and the name has to stay inside the workspace. A file
+    // that does not is not described at all — the report itself still stands.
     // One transaction: the report, its ledger entry and the work of delivering it are written together, or none of them is.
     const outcome = this.store.atomic(() => {
       if (key !== undefined) {
@@ -6380,7 +6634,7 @@ export class ControlPlane {
             plan: undefined as ReportPlan | undefined }
         }
       }
-      const written = this.engine.report(ticketId, report)
+      const written = this.engine.report(ticketId, files.length === 0 ? report : { ...report, artifacts: files })
       // The memories the report names are the ones the task really used — but only the ones that were really in front of
       // it. The service compares the names with the ledger of the injection it wrote itself, so an id the task never
       // carried, a memory of another Project and a credential change nothing.
@@ -6426,6 +6680,37 @@ export class ControlPlane {
     this.creditAppliedMemories(outcome.ticket, own)
     this.carryOutReportDelivery(outcome.ticket, own, outcome.plan, key)
     return outcome.ticket
+  }
+
+  /**
+   * The files a report names, as facts about this Assignment.
+   *
+   * A file belongs to the work only when it belongs to the Assignment: the node has to be the one the Assignment runs
+   * on, the scope has to be the Assignment's own, and the name has to stay inside the workspace — a name that climbs out
+   * with `..`, an absolute name and a drive letter are all refused. A file that does not belong is not described at all,
+   * and the report itself still stands: the work happened, whatever one reference claimed.
+   */
+  private artifactsOf(assignmentId: string, artifacts: readonly ArtifactRef[] | undefined): WorkerArtifact[] {
+    if (artifacts === undefined || artifacts.length === 0) return []
+    const target = this.bindings.target(assignmentId)
+    const nodeId = target?.nodeId ?? this.dispatch.primaryNodeId
+    const scope = target?.logicalWorkspaceKey ?? ''
+    const files: WorkerArtifact[] = []
+    for (const artifact of artifacts) {
+      if (artifact.nodeId !== nodeId) continue
+      if (artifact.logicalWorkspaceKey !== scope) continue
+      if (!isSafeArtifactPath(artifact.relativePath)) continue
+      if (!/^[0-9a-f]{64}$/.test(artifact.sha256)) continue
+      files.push({
+        nodeId: artifact.nodeId,
+        logicalWorkspaceKey: artifact.logicalWorkspaceKey,
+        relativePath: artifact.relativePath,
+        sizeBytes: artifact.sizeBytes,
+        sha256: artifact.sha256,
+        updatedAt: artifact.updatedAt,
+      })
+    }
+    return files
   }
 
   /**
@@ -6917,13 +7202,13 @@ export class ControlPlane {
     if (event.type !== 'session.event' || event.kind !== 'guard.denial') return
     const facts = guardDenialFacts(event.data)
     if (facts === undefined) return
-    // The node that reported it must be the node this control plane talks to, and the backend must be the one it runs:
+    // The node that reported it must be the node that owns the Session, and the backend must be the one it runs:
     // a fact of another machine or of another backend is not a fact about this work.
-    if (event.nodeId !== this.options.nodeId) return
-    if (facts.backend !== CONTROL_BACKEND) return
     const record = this.sessions.get(event.sessionId)
     if (record === undefined) return
-    if (record.nodeId !== '' && record.nodeId !== this.options.nodeId) return
+    if (event.nodeId !== this.options.nodeId) return
+    if (facts.backend !== CONTROL_BACKEND) return
+    if (record.nodeId !== '' && record.nodeId !== event.nodeId) return
     if (record.revokedAt !== undefined) return
     if (record.operatorStop !== undefined) return
     // The Session must be one that is still there: a Session the node reported as gone or archived is not the Session
@@ -7286,6 +7571,8 @@ export class ControlPlane {
   private async createAssignmentWorker(projectId: string | undefined, assignmentId: string, ticketId: string,
     prompt: string): Promise<SessionRecord> {
     if (projectId !== undefined && !this.store.projects.get(projectId)) throw new Error(`Unknown project ${projectId}`)
+    // The control plane's own node is the one the Router lives on, and it has to be there for the work to start at all.
+    // The node the Assignment itself runs on is checked in `ensureWorker`, where that target is known.
     this.requireNodeOnline()
     const sessionId = `worker-${assignmentId}`
     // The Ticket decides whether this Assignment may still run: the Session record is the control plane's own fact, and
@@ -7470,9 +7757,13 @@ export class ControlPlane {
     const bindKey = retry ? this.uniqueKey('project-bind-confirm', project.id) : `project-bind:${project.id}`
     const ensureKey = retry ? this.uniqueKey('pm-ensure-confirm', project.id) : `pm-ensure:${project.id}`
     try {
-      await this.options.node.send({ ...this.base(workspaceKey), type: 'workspace.ensure', projectId: project.id, workspace: path })
-      await this.options.node.send({ ...this.base(bindKey), type: 'project.bind', projectId: project.id, workspace: path })
-      await this.options.node.send({ ...this.base(ensureKey), type: 'pm.ensure', sessionId: record.sessionId,
+      // A Project's PM stays on the node the Project was bound to: the cross-node choice is open for independent
+      // Tickets only, and a Project's Workers share its workspace.
+      await this.send(this.dispatch.primaryNodeId, { ...this.base(workspaceKey), type: 'workspace.ensure',
+        projectId: project.id, workspace: path })
+      await this.send(this.dispatch.primaryNodeId, { ...this.base(bindKey), type: 'project.bind',
+        projectId: project.id, workspace: path })
+      await this.send(this.dispatch.primaryNodeId, { ...this.base(ensureKey), type: 'pm.ensure', sessionId: record.sessionId,
         project: { id: project.id, title: project.title, goal: project.goal }, workspace: path, profile: PM_PROFILE,
         sessionToken: token, prompt: PM_PROFILE.prompt })
     } catch (error) {
@@ -7512,6 +7803,67 @@ export class ControlPlane {
     return { ...WORKER_PROFILE, mandateTools: effective }
   }
 
+  /**
+   * The node and the backend one Assignment runs on.
+   *
+   * The target was decided once and written down before the Worker was created, so it is read back here rather than
+   * decided again: a retry, a lost receipt and a restart all find the same machine.
+   *
+   * **The Ticket is the durable owner of that machine.** An Assignment is replaced when a Ticket is retried or continued,
+   * and the machine does not change with it: a Ticket that was pinned to a node keeps that node for every Assignment that
+   * follows, and it is never carried to another one. An Assignment that was never pinned — one of an older database —
+   * keeps the older behaviour and runs on the primary node, in the workspace the control plane has always used.
+   */
+  private targetOfAssignment(assignmentId: string, ticketId: string): AssignmentTarget {
+    const pinned = this.bindings.target(assignmentId)
+    if (pinned !== undefined) {
+      return { nodeId: pinned.nodeId, backendId: pinned.backendId, logicalWorkspaceKey: pinned.logicalWorkspaceKey }
+    }
+    // The Ticket's own target: the machine the Ticket was pinned to, whatever Assignment runs it now.
+    const ticketTarget = this.bindings.ticketTarget(ticketId)
+    if (ticketTarget !== undefined) {
+      // The Assignment is written down with the Ticket's target, so the next attempt finds the same machine instead of
+      // deciding again. A conflict is not swallowed: it means the Assignment was pinned somewhere else, and that fact
+      // wins over the one this call would write.
+      try {
+        this.bindings.bindTarget(assignmentId, ticketId, ticketTarget.nodeId, ticketTarget.backendId,
+          ticketTarget.logicalWorkspaceKey)
+      } catch (error) {
+        const written = this.bindings.target(assignmentId)
+        if (written === undefined) throw error
+        return { nodeId: written.nodeId, backendId: written.backendId, logicalWorkspaceKey: written.logicalWorkspaceKey }
+      }
+      return { nodeId: ticketTarget.nodeId, backendId: ticketTarget.backendId,
+        logicalWorkspaceKey: ticketTarget.logicalWorkspaceKey }
+    }
+    const nodeId = this.dispatch.primaryNodeId
+    const backendId = this.dispatch.primaryBackendId
+    const target: AssignmentTarget = { nodeId, backendId, logicalWorkspaceKey: '' }
+    // The fallback is written down as well, so the next attempt finds the same target instead of deciding again.
+    try {
+      if (ticketId !== '') this.bindings.bindTicketTarget(ticketId, nodeId, backendId, '')
+      this.bindings.bindTarget(assignmentId, ticketId, nodeId, backendId, '')
+    } catch (error) {
+      // Another attempt wrote it in the meantime: its target is the one that counts.
+      const written = this.bindings.target(assignmentId) ?? this.bindings.ticketTarget(ticketId)
+      if (written === undefined) throw error
+      return { nodeId: written.nodeId, backendId: written.backendId, logicalWorkspaceKey: written.logicalWorkspaceKey }
+    }
+    return target
+  }
+
+  /**
+   * The target one Assignment runs on, as the two facts the node needs.
+   *
+   * The logical workspace key is empty for the node the control plane shares a file system with, and it names the
+   * Ticket's own scope for every other node: the two machines do not share a directory tree, so the control plane names
+   * a scope and the node resolves it against its own root.
+   */
+  private logicalWorkspaceOf(ticketId: string, nodeId: string): string {
+    if (nodeId === this.dispatch.primaryNodeId) return ''
+    return `standalone/${ticketId}`
+  }
+
   private async ensureWorker(projectId: string | undefined, assignmentId: string, ticketId: string,
     prompt: string): Promise<SessionRecord> {
     const sessionId = `worker-${assignmentId}`
@@ -7535,11 +7887,20 @@ export class ControlPlane {
     const workspaceId = projectId ?? ticketId
     const projectWorkspace = projectId ? this.store.projects.get(projectId)?.workspace : undefined
     const path = this.workspacePath(projectWorkspace ?? join(this.options.workspaceRoot, workspaceId))
+    // The Assignment's life is checked again before anything leaves this control plane: the launch was deferred until the
+    // transaction that created the Assignment had settled, and the Assignment may have been replaced or ended in the
+    // meantime. A Worker that started for work that is over would take the place of the Worker that replaced it.
+    this.assertAssignmentDispatchable(assignmentId, undefined)
+    // The node this Assignment runs on. It was decided once, when the Assignment was created, and it was written down
+    // before the Worker was: a Worker that starts now runs where its Ticket's files are, and a retry finds the same
+    // machine again. An Assignment of a Project keeps the node the Project was bound to.
+    const target = this.targetOfAssignment(assignmentId, ticketId)
+    this.requireNodeOnline(target.nodeId)
     const at = this.now()
     const retry = existing !== undefined
     const record: SessionRecord = existing
       ? this.restartSession(existing, path, at)
-      : { sessionId, projectId: workspaceId, assignmentId, role: 'worker', nodeId: this.options.nodeId, workspace: path,
+      : { sessionId, projectId: workspaceId, assignmentId, role: 'worker', nodeId: target.nodeId, workspace: path,
           status: 'starting', toolProfile: WORKER_PROFILE.name, backendSessionId: `fake-${sessionId}`, createdAt: at,
           updatedAt: at }
     const token = this.issueToken(record)
@@ -7588,9 +7949,14 @@ export class ControlPlane {
     const staleBrief = !this.contextIsCurrent(scope, sessionId, brief)
     if (staleBrief) brief = { message: prompt, block: '', memoryIds: [], provisionalIds: [] }
     try {
-      await this.options.node.send({ ...this.base(createKey), type: 'worker.create', sessionId, projectId: workspaceId,
-        assignmentId, ticketId, workspace: path, profile: this.workerProfileFor(assignmentId, ticketId),
-        sessionToken: token, prompt: brief.message })
+      // The create goes to the node the Assignment was pinned to, and it carries the logical workspace key: the two
+      // machines do not share a file system, so the node resolves the key against its own root.
+      await this.send(target.nodeId, { ...this.base(createKey, target.nodeId), type: 'worker.create', sessionId,
+        projectId: workspaceId, assignmentId, ticketId, workspace: path,
+        profile: this.workerProfileFor(assignmentId, ticketId),
+        sessionToken: token, prompt: brief.message,
+        ...(target.logicalWorkspaceKey === '' ? {} : { logicalWorkspaceKey: target.logicalWorkspaceKey }),
+        backendId: target.backendId })
       // The node took the create: the delivery of the block is confirmed on the path that carried it. A Worker that
       // reports as soon as it starts finds its block in the ledger either way — it was written before the create. A
       // control plane that is closing does not write: its file is about to be closed.
@@ -7737,7 +8103,9 @@ export class ControlPlane {
     const staleContext = options.sealed !== true && !this.contextIsCurrent(scope, sessionId, delivery)
     if (staleContext) delivery = { message: text, block: '', memoryIds: [], provisionalIds: [] }
     try {
-      await this.options.node.send({ ...this.base(key), type: 'session.message', sessionId, text: delivery.message,
+      // The message goes to the node that owns the Session: a Worker of another machine is messaged on that machine.
+      const nodeId = this.nodeOfSession(sessionId)
+      await this.send(nodeId, { ...this.base(key, nodeId), type: 'session.message', sessionId, text: delivery.message,
         sessionToken: token, ...(inputIds && inputIds.length ? { inputIds } : {}),
         ...(options.routerModel ? { routerModel: options.routerModel } : {}) })
     } catch (error) {
@@ -7921,7 +8289,10 @@ export class ControlPlane {
 
   /** Ask the node to stop one Session; the command's own answer is the node's confirmation. */
   private async stopSession(sessionId: string, reason?: string): Promise<void> {
-    await this.options.node.send({ ...this.base(this.uniqueKey('cancel', sessionId)), type: 'session.cancel', sessionId,
+    // The stop goes to the node that owns the Session: a Worker of another machine is stopped on that machine, and a
+    // stop is never carried to a node that does not hold it.
+    const nodeId = this.nodeOfSession(sessionId)
+    await this.send(nodeId, { ...this.base(this.uniqueKey('cancel', sessionId), nodeId), type: 'session.cancel', sessionId,
       ...(reason ? { reason } : {}) })
   }
 
@@ -7955,8 +8326,9 @@ export class ControlPlane {
    */
   async archiveSession(sessionId: string): Promise<void> {
     const record = this.requireSession(sessionId)
-    this.requireNodeOnline()
-    await this.options.node.send({ ...this.base(this.uniqueKey('archive', sessionId)), type: 'session.archive', sessionId })
+    const nodeId = this.nodeOfSession(sessionId)
+    this.requireNodeOnline(nodeId)
+    await this.send(nodeId, { ...this.base(this.uniqueKey('archive', sessionId), nodeId), type: 'session.archive', sessionId })
     if (record.status === 'archived') return
     const at = this.now()
     record.status = 'archived'
@@ -7969,8 +8341,10 @@ export class ControlPlane {
 
   async setPermission(sessionId: string, permission: string): Promise<void> {
     this.requireSession(sessionId)
-    this.requireNodeOnline()
-    await this.options.node.send({ ...this.base(this.uniqueKey('permission', sessionId)), type: 'permission.set', sessionId, permission })
+    const nodeId = this.nodeOfSession(sessionId)
+    this.requireNodeOnline(nodeId)
+    await this.send(nodeId, { ...this.base(this.uniqueKey('permission', sessionId), nodeId), type: 'permission.set',
+      sessionId, permission })
     this.audit.record({ actor: 'operator', kind: 'session', action: 'permission', targetKind: 'session',
       targetId: sessionId, detail: permission })
   }
@@ -8160,7 +8534,7 @@ export class ControlPlane {
       throw new OperatorError(409, `The Session ${sessionId} has no running turn the control plane knows of`)
     }
     if (outcome.refusal === 'unsupported') {
-      throw new OperatorError(409, `The node ${this.options.nodeId} cannot interrupt a turn: it does not offer `
+      throw new OperatorError(409, `The node ${this.nodeOfSession(sessionId)} cannot interrupt a turn: it does not offer `
         + `"${NODE_CAPABILITY_TURN_INTERRUPT}"`, NODE_ERROR_UNSUPPORTED_CAPABILITY)
     }
     if (outcome.refusal === 'stopped') {
@@ -8225,11 +8599,11 @@ export class ControlPlane {
       }
       return { interrupted: false, confirmed: false, error: resolution.reason }
     }
-    if (!this.nodeSupportsTurnInterrupt()) {
+    if (!this.nodeSupportsTurnInterrupt(sessionId)) {
       // The backend cannot end one turn. The request is refused with its own code, and the Session is left alone: a
       // cancellation of the whole Session is not what the operator asked for and would end the work they wanted to keep.
       return { interrupted: false, confirmed: false, refusal: 'unsupported', code: NODE_ERROR_UNSUPPORTED_CAPABILITY,
-        error: `The node ${this.options.nodeId} does not offer "${NODE_CAPABILITY_TURN_INTERRUPT}"` }
+        error: `The node ${this.nodeOfSession(sessionId)} does not offer "${NODE_CAPABILITY_TURN_INTERRUPT}"` }
     }
     const turn = this.sessionTurns.get(sessionId)
     if (turn === undefined) {
@@ -8244,7 +8618,8 @@ export class ControlPlane {
     }
     try {
       // The turn is named, so a node that already runs another turn refuses instead of ending that one.
-      await this.options.node.send({ ...this.base(this.uniqueKey('interrupt', sessionId)), type: 'session.interrupt',
+      const nodeId = this.nodeOfSession(sessionId)
+      await this.send(nodeId, { ...this.base(this.uniqueKey('interrupt', sessionId), nodeId), type: 'session.interrupt',
         sessionId, ...(reason ? { reason } : {}), turn })
     } catch (error) {
       // A node that refused because its backend cannot end a turn is refused in the same words as the local check: the
@@ -8291,15 +8666,20 @@ export class ControlPlane {
     return { interrupt: outcome, delivered: sent.delivered }
   }
 
-  /** Whether the node offers to interrupt one running turn of one Session. */
-  private nodeSupportsTurnInterrupt(): boolean {
-    const capabilities = this.nodes.get(this.options.nodeId)?.capabilities
+  /**
+   * Whether the node of a Session offers to interrupt one running turn of it.
+   *
+   * The capability is the node's own answer, and it is read from the node that owns the Session: a backend of another
+   * machine says nothing about this one.
+   */
+  private nodeSupportsTurnInterrupt(sessionId: string): boolean {
+    const capabilities = this.nodes.get(this.nodeOfSession(sessionId))?.capabilities
     return Array.isArray(capabilities) && capabilities.includes(NODE_CAPABILITY_TURN_INTERRUPT)
   }
 
   /** Whether the node is known to be unreachable right now. */
   private nodeOffline(): boolean {
-    return this.nodes.get(this.options.nodeId)?.online === false
+    return this.nodes.get(this.dispatch.primaryNodeId)?.online === false
   }
 
   /**
@@ -9169,10 +9549,10 @@ export class ControlPlane {
     if (role !== 'router' && role !== 'pm' && role !== 'worker') {
       throw new ToolCallError('forbidden', `This Session may not read the ${subject}`)
     }
-    // A Session belongs to one node: a record that names another machine is not this control plane's Session, and the
-    // work it would read is that machine's. A record that names no node at all is a record from before the binding
-    // existed, and it is left alone.
-    if (record.nodeId !== '' && record.nodeId !== this.options.nodeId) {
+    // A Session belongs to one node: a record that names a machine this control plane does not have is not one of its
+    // Sessions, and the work it would read is that machine's. A record that names no node at all is a record from before
+    // the binding existed, and it is left alone.
+    if (record.nodeId !== '' && this.dispatch.portFor(record.nodeId) === undefined) {
       throw new ToolCallError('forbidden',
         `This Session belongs to the node ${record.nodeId}, not to ${this.options.nodeId}`)
     }
@@ -9201,9 +9581,12 @@ export class ControlPlane {
         throw new ToolCallError('forbidden',
           `This Session is not the Worker of the Assignment ${assignmentId}`)
       }
-      // The resolved target is bound to this control plane's own node and backend: a target of another machine or another
-      // backend is a different target, whatever the record says.
-      if (resolved.handle.binding.nodeId !== this.options.nodeId || resolved.handle.binding.backendId !== 'dsh') {
+      // The resolved target is bound to the node and the backend the Assignment was pinned to: a target of another
+      // machine or another backend is a different target, whatever the record says.
+      const target = assignmentId === undefined ? undefined : this.bindings.target(assignmentId)
+      const nodeId = target?.nodeId ?? this.options.nodeId
+      const backendId = target?.backendId ?? this.dispatch.primaryBackendId
+      if (resolved.handle.binding.nodeId !== nodeId || resolved.handle.binding.backendId !== backendId) {
         throw new ToolCallError('forbidden', 'This Worker Session is not bound to this node and backend')
       }
     }
@@ -10081,8 +10464,10 @@ export class ControlPlane {
       ? this.uniqueKey('manager-ensure-confirm', MEMORY_MANAGER_SESSION_ID)
       : `manager-ensure:${MEMORY_MANAGER_SESSION_ID}`
     try {
-      await this.options.node.send({ ...this.base(ensureKey), type: 'memory_manager.ensure', sessionId: record.sessionId,
-        workspace: path, profile: MEMORY_MANAGER_PROFILE, sessionToken: token, prompt: MEMORY_MANAGER_PROFILE.prompt })
+      // The memory manager is a system role of the control plane's own node: it is never carried to another machine.
+      await this.send(this.dispatch.primaryNodeId, { ...this.base(ensureKey), type: 'memory_manager.ensure',
+        sessionId: record.sessionId, workspace: path, profile: MEMORY_MANAGER_PROFILE, sessionToken: token,
+        prompt: MEMORY_MANAGER_PROFILE.prompt })
     } catch (error) {
       return this.recoverEnsureFailure(record, error, 'Memory Manager')
     }
@@ -10667,6 +11052,8 @@ export class ControlPlane {
   private consoleTicket(ticket: Ticket): ConsoleTicket {
     const assignment = latestAssignment(ticket)
     const review = currentReview(ticket)
+    const target = assignment === undefined ? undefined : this.bindings.target(assignment.id)
+    const artifacts: readonly WorkerArtifact[] = assignment?.report?.artifacts ?? []
     return {
       id: ticket.id,
       title: ticket.title,
@@ -10674,8 +11061,13 @@ export class ControlPlane {
       status: pmTicketStatus(ticket),
       ...(assignment === undefined ? {} : { assignment: { id: assignment.id, state: assignment.state,
         sessionId: this.workerSessionFor(assignment.id),
+        ...(target === undefined ? {} : { nodeId: target.nodeId, backendId: target.backendId }),
         ...(assignment.report === undefined ? {} : { report: { state: assignment.report.state,
-          summary: assignment.report.summary, at: assignment.report.at } }) } }),
+          summary: assignment.report.summary, at: assignment.report.at,
+          ...(artifacts.length === 0 ? {} : { artifacts: artifacts.map(artifact => ({
+            nodeId: artifact.nodeId, relativePath: artifact.relativePath, sizeBytes: artifact.sizeBytes,
+            sha256: artifact.sha256, updatedAt: artifact.updatedAt,
+          })) }) } }) } }),
       ...(review === undefined ? {} : { review: { id: review.id, state: review.state, assignmentId: review.assignmentId,
         at: review.at, ...(review.summary === undefined ? {} : { summary: review.summary }) } }),
       ...(ticket.attention === undefined ? {} : { attention: { question: ticket.attention.question } }),
@@ -10772,8 +11164,78 @@ export class ControlPlane {
     try { this.store.close() } finally { await this.releaseLock().catch(() => {}) }
   }
 
-  private base(idempotencyKey: string) {
-    return { protocolVersion: NODE_PROTOCOL_VERSION, nodeId: this.options.nodeId, idempotencyKey, at: this.now() } as const
+  private base(idempotencyKey: string, nodeId: string = this.options.nodeId) {
+    return { protocolVersion: NODE_PROTOCOL_VERSION, nodeId, idempotencyKey, at: this.now() } as const
+  }
+
+  /**
+   * The node a Session runs on.
+   *
+   * A Session belongs to one machine, and the record says which: the Worker of an Assignment carries the node its target
+   * was pinned to, and every other Session lives on the node the Router lives on. A Session this control plane does not
+   * hold has no node of its own, and the primary is the only safe answer for it.
+   */
+  private nodeOfSession(sessionId: string): string {
+    const record = this.sessions.get(sessionId)
+    if (record === undefined) return this.dispatch.primaryNodeId
+    return this.nodeOfRecord(record)
+  }
+
+  /**
+   * The node one Session record runs on.
+   *
+   * A Worker of an Assignment runs on the machine its target was pinned to: the pin is the fact, and the record is only
+   * what the kernel remembers of it. Every other Session runs on the node its own record names.
+   */
+  private nodeOfRecord(record: SessionRecord): string {
+    if (record.role === 'worker' && record.assignmentId !== undefined) {
+      const target = this.bindings.target(record.assignmentId)
+      if (target !== undefined) return target.nodeId
+    }
+    if (record.nodeId !== '') return record.nodeId
+    return this.dispatch.primaryNodeId
+  }
+
+  /**
+   * Send one command to the node it belongs to.
+   *
+   * The command is addressed to that node, and it leaves through that node's own transport: a command for a node this
+   * control plane does not have is refused, and it is never sent to another node instead.
+   */
+  private async send(nodeId: string, command: NodeCommand): Promise<void> {
+    const port = this.dispatch.portFor(nodeId)
+    if (port === undefined) {
+      throw new SessionEnsureError(`This control plane has no node ${nodeId}; the command was not sent`)
+    }
+    await port.send(command)
+  }
+
+  /**
+   * Ask one node about one Session.
+   *
+   * The question goes to the node that owns the Session, and it is the node's own answer that is read. A node that
+   * cannot be asked answers nothing at all: the caller is told so rather than shown a fact of another machine.
+   */
+  private async inspectOn(nodeId: string, sessionId: string, routerDetails?: true): Promise<SessionInspection> {
+    const port = this.dispatch.portFor(nodeId)
+    if (port === undefined || port.inspect === undefined) {
+      throw new SessionEnsureError(`The node ${nodeId} cannot answer a question about a Session`)
+    }
+    return port.inspect(sessionId, routerDetails)
+  }
+
+  /**
+   * Ask one node what it can prove about one delivery.
+   *
+   * The question goes to the node that owns the Session, and a node that cannot be asked proves nothing: the answer
+   * stays `unknown`, which is never a licence to send the message again.
+   */
+  private async evidenceOn(nodeId: string, sessionId: string, deliveryKey: string): Promise<DeliveryEvidence> {
+    const port = this.dispatch.portFor(nodeId)
+    if (port === undefined || port.evidence === undefined) {
+      return { state: 'unknown', reason: 'the node cannot answer a question about a delivery' }
+    }
+    return port.evidence(sessionId, deliveryKey)
   }
 
   /**
@@ -10925,13 +11387,12 @@ export class ControlPlane {
     // work is over — a stopped or a revoked one is exactly what an operator wants to look at.
     const resolved = this.resolver.resolveSessionNow(sessionId, 'reconcile')
     if (!resolved.ok && resolved.code !== 'TARGET_NOT_FOUND') return undefined
-    const inspect = this.options.node.inspect
-    if (inspect) {
-      try {
-        return await inspect.call(this.options.node, sessionId)
-      } catch {
-        // Fall through to the command/event path: a transport may implement `inspect` only partially.
-      }
+    // The question goes to the node that owns the Session.
+    const nodeId = this.nodeOfSession(sessionId)
+    try {
+      return await this.inspectOn(nodeId, sessionId)
+    } catch {
+      // Fall through to the command/event path: a transport may implement `inspect` only partially.
     }
     return this.inspectOverProtocol(sessionId)
   }
@@ -10942,6 +11403,7 @@ export class ControlPlane {
    */
   private inspectOverProtocol(sessionId: string, routerDetails?: true): Promise<SessionInspection | undefined> {
     const requestId = this.uniqueKey('session-inspect', sessionId)
+    const nodeId = this.nodeOfSession(sessionId)
     return new Promise<SessionInspection | undefined>(resolve => {
       const finish = (inspection?: SessionInspection): void => {
         clearTimeout(timer)
@@ -10950,7 +11412,7 @@ export class ControlPlane {
       }
       const timer = setTimeout(() => finish(), this.options.inspectionTimeoutMs ?? 500)
       this.pendingInspections.set(requestId, inspection => finish(inspection))
-      void this.options.node.send({ ...this.base(requestId), type: 'session.inspect', sessionId,
+      void this.send(nodeId, { ...this.base(requestId, nodeId), type: 'session.inspect', sessionId,
         ...(routerDetails ? { routerDetails } : {}) })
         .catch(() => finish())
     })
@@ -11087,10 +11549,14 @@ export class ControlPlane {
    * facade reports as 502 rather than 200. An unknown status is not treated as offline: startup registration is the
    * fail-fast boundary, and an in-process node may never publish a status of its own.
    */
-  private requireNodeOnline(): void {
-    const status = this.nodes.get(this.options.nodeId)
+  private requireNodeOnline(nodeId: string = this.dispatch.primaryNodeId): void {
+    const status = this.nodes.get(nodeId)
     if (status?.online === false) {
-      throw new SessionEnsureError(`The node ${this.options.nodeId} is offline; the command was not sent`)
+      throw new SessionEnsureError(`The node ${nodeId} is offline; the command was not sent`)
+    }
+    // A node this control plane has never reached is not reachable either: the command would go into the void.
+    if (status === undefined && !this.dispatch.isOnline(nodeId)) {
+      throw new SessionEnsureError(`The node ${nodeId} is offline; the command was not sent`)
     }
   }
 
@@ -11125,10 +11591,44 @@ export class ControlPlane {
   }
 
   private issueToken(record: SessionRecord): string {
+    // The token names the node and the backend the Session is bound to: a token of another node opens nothing here, so a
+    // callback that arrives with the wrong binding never reaches the work it names.
     return issueSessionToken({ sid: record.sessionId, pid: record.projectId,
-      ...(record.assignmentId === undefined ? {} : { aid: record.assignmentId }), role: record.role, backend: 'dsh',
-      nodeId: this.options.nodeId, tv: record.tokenVersion ?? 0 }, this.options.secret,
+      ...(record.assignmentId === undefined ? {} : { aid: record.assignmentId }), role: record.role,
+      backend: this.backendKindOf(record), nodeId: this.nodeOfRecord(record),
+      tv: record.tokenVersion ?? 0 }, this.options.secret,
     this.options.sessionTokenTtlSeconds ?? this.options.tokenTtlSeconds ?? 3600)
+  }
+
+  /**
+   * The backend a Session runs in, as the protocol names a backend.
+   *
+   * A backend id the protocol does not know is read as the DSH backend: the boundary that says "a token of another
+   * backend opens nothing" stays the boundary it always was.
+   */
+  private backendKindOf(record: SessionRecord): BackendKind {
+    const id = this.backendOfRecord(record) ?? this.dispatch.primaryBackendId
+    return (KNOWN_NODE_BACKENDS as readonly string[]).includes(id) ? id as BackendKind : 'dsh'
+  }
+
+  /**
+   * The backend a Session runs in, when the control plane knows one of its own for it.
+   *
+   * A Worker of an Assignment runs in the backend its target was pinned to, and every other Session runs in the backend
+   * of the node it lives on.
+   */
+  private backendOfSession(sessionId: string): string | undefined {
+    const record = this.sessions.get(sessionId)
+    if (record === undefined) return undefined
+    return this.backendOfRecord(record)
+  }
+
+  private backendOfRecord(record: SessionRecord): string | undefined {
+    if (record.role === 'worker' && record.assignmentId !== undefined) {
+      const target = this.bindings.target(record.assignmentId)
+      if (target !== undefined) return target.backendId
+    }
+    return this.dispatch.backendOf(record.nodeId) ?? this.dispatch.primaryBackendId
   }
 
   /**
@@ -11140,17 +11640,24 @@ export class ControlPlane {
    */
   private applyNodeStatus(status: NodeStatus): void {
     const previous = this.nodes.get(status.nodeId)
-    this.nodes.set(status.nodeId, status)
-    if (status.nodeId === this.options.nodeId && status.online && previous !== undefined && previous.online === false) {
+    // The backend the node names is checked against the one this control plane configured: a node that runs another
+    // backend is not the machine the work was bound to, and the work waits for the machine that has its files. A node
+    // that names no backend at all keeps the older behaviour.
+    const configured = this.dispatch.backendOf(status.nodeId)
+    const advertised = status.backendId
+    const effective: NodeStatus = configured !== undefined && advertised !== undefined && advertised !== ''
+      && advertised !== configured ? { ...status, online: false } : status
+    this.nodes.set(status.nodeId, effective)
+    if (status.nodeId === this.options.nodeId && effective.online && previous !== undefined && previous.online === false) {
       this.rotateNodeGeneration()
     }
     // Only a change of liveness is a fact worth keeping: a heartbeat that repeats what is already known is not an event.
-    if (previous?.online !== status.online) {
-      this.audit.record({ actor: 'system', kind: 'node', action: status.online ? 'online' : 'offline',
+    if (previous?.online !== effective.online) {
+      this.audit.record({ actor: 'system', kind: 'node', action: effective.online ? 'online' : 'offline',
         targetKind: 'node', targetId: status.nodeId, detail: status.backend })
     }
     // A node that came back may take the messages that waited for it.
-    if (status.nodeId === this.options.nodeId && status.online) {
+    if (status.nodeId === this.options.nodeId && effective.online) {
       this.scheduleRouterQueue()
       // A review that waited for a superior on this node may go out now: the node is reachable again. The review is
       // only carried out when the evidence says so, and the claim of a review keeps two visits from sending it twice.
@@ -11205,6 +11712,8 @@ export class ControlPlane {
   private ownsEvent(event: NodeEvent): boolean {
     if (event.nodeId === '') return true
     if (event.sessionId === '') return true
+    // A node-scoped fact of a machine this control plane does not have is not its business at all.
+    if (this.dispatch.portFor(event.nodeId) === undefined) return false
     // An inspection answers a request this control plane sent, and it answers it whoever answers it: the check that
     // follows the request is the one that says whether the answer is about the right Session.
     if (event.type === 'session.inspected') return true
@@ -11227,16 +11736,15 @@ export class ControlPlane {
    * the console.
    */
   private acceptsToolFact(event: NodeEvent & { type: 'tool.fact' }): boolean {
-    // The node that reported the fact must be the node this control plane talks to, and the backend that made the call
-    // must be the backend this control plane runs: a fact of another machine or of another backend is not a fact about
-    // this work.
-    if (event.nodeId !== this.options.nodeId) return false
+    // The node that reported the fact must be the node that owns the Session, and the backend that made the call must be
+    // the backend this control plane runs: a fact of another machine or of another backend is not a fact about this work.
+    const record = this.sessions.get(event.sessionId)
+    if (record === undefined) return false
+    if (event.nodeId !== this.nodeOfSession(event.sessionId)) return false
     if (event.fact.backend !== undefined && event.fact.backend !== CONTROL_BACKEND) return false
     // The identity of the call is required: a fact without one cannot be told apart from a replay of another fact, and
     // a fact that is counted twice is a fact that says something that is not true.
     if (safeIdentity(event.fact.callId) === '') return false
-    const record = this.sessions.get(event.sessionId)
-    if (record === undefined) return false
     if (record.role !== event.role) return false
     if ((record.assignmentId ?? '') !== (event.assignmentId ?? '')) return false
     const project = this.effectiveProjectOf(record)
@@ -11355,7 +11863,7 @@ export class ControlPlane {
     if (event.type === 'review.diff') {
       const pending = this.pendingReviewDiffs.get(event.requestId)
       if (!pending) return
-      if (event.nodeId !== this.options.nodeId) {
+      if (event.nodeId !== this.dispatch.primaryNodeId) {
         pending.settle({ status: 'failed', reason: 'The review diff came from another node' })
         return
       }

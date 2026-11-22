@@ -18,9 +18,10 @@ import type {} from '@deepseek-ai/dsh-permission-presets'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { cancelled, stopBackground } from '../executor/background.ts'
-import { WORKER_REPORT_STATES, PROJECT_GATE_CONDITIONS, type DeliveryEvidence, type GuardDenialReasonCode, type NodeStatus, type RoleProfile, type SessionInspection, type SessionStatus,
+import { WORKER_REPORT_STATES, PROJECT_GATE_CONDITIONS, type ArtifactRef, type DeliveryEvidence, type GuardDenialReasonCode, type NodeStatus, type RoleProfile, type SessionInspection, type SessionStatus,
   type RouterModel, type RouterOptions, type WorkerReportState } from '../shared/protocol.ts'
 import { nodeWorkspace, type DshPortEvent, type DshPortHost, type NodeSessionRole } from './dsh-port.ts'
+import { describeArtifact } from './workspace-resolver.ts'
 
 /** What a cancel tells the Session's jobs when the command carried no reason of its own. */
 const STOP_REASON = 'The Session was stopped'
@@ -422,7 +423,8 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHost {
 
   /** Register the role's proxy tools once per Agent and keep their bearer credential current. */
   const installTools = (agent: unknown, details: { sessionId: string; role: 'pm' | 'worker' | 'router' | 'manager';
-    sessionToken: string; ticketId?: string; assignmentId?: string }): void => {
+    sessionToken: string; ticketId?: string; assignmentId?: string; workspace?: string;
+    logicalWorkspaceKey?: string }): void => {
     if (!controlUrl) return
     const existing = toolSessions.get(details.sessionId)
     if (existing && existing.agent === agent && existing.role === details.role) {
@@ -432,7 +434,10 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHost {
     const session = { agent, role: details.role, credential: { current: details.sessionToken } }
     registerControlTools(agent, { baseUrl: controlUrl, role: details.role, credential: session.credential,
       fetch: fetchImpl, ...(details.ticketId === undefined ? {} : { ticketId: details.ticketId }),
-      ...(details.assignmentId === undefined ? {} : { assignmentId: details.assignmentId }) })
+      ...(details.assignmentId === undefined ? {} : { assignmentId: details.assignmentId }),
+      nodeId: input.nodeId,
+      ...(details.workspace === undefined ? {} : { workspace: details.workspace }),
+      ...(details.logicalWorkspaceKey === undefined ? {} : { logicalWorkspaceKey: details.logicalWorkspaceKey }) })
     toolSessions.set(details.sessionId, session)
   }
 
@@ -684,7 +689,8 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHost {
   }
 
   return {
-    async ensureSession({ sessionId, workspace, title, role, prompt, profile, sessionToken, ticketId, assignmentId }) {
+    async ensureSession({ sessionId, workspace, title, role, prompt, profile, sessionToken, ticketId, assignmentId,
+      logicalWorkspaceKey }) {
       const directory = nodeWorkspace(root, workspace)
       try {
         mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -701,8 +707,9 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHost {
         applyToolBoundary(agent, { sessionId, role, profile,
           ...(assignmentId === undefined ? {} : { assignmentId }) })
         // Tools are ready before any turn can start.
-        installTools(agent, { sessionId, role, sessionToken,
-          ...(ticketId === undefined ? {} : { ticketId }), ...(assignmentId === undefined ? {} : { assignmentId }) })
+        installTools(agent, { sessionId, role, sessionToken, workspace: directory,
+          ...(ticketId === undefined ? {} : { ticketId }), ...(assignmentId === undefined ? {} : { assignmentId }),
+          ...(logicalWorkspaceKey === undefined ? {} : { logicalWorkspaceKey }) })
         // One stable key per Session: a repeated ensure never installs the role prompt twice. With a control URL the
         // usage note rides the same message, so the first turn already knows the tool and the Session's Ticket.
         const text = controlUrl
@@ -1111,6 +1118,15 @@ interface ControlToolOptions {
   fetch: DshPortFetch
   ticketId?: string
   assignmentId?: string
+  /**
+   * The node's own id and the Session's own workspace.
+   *
+   * They are what a file reference is built from: a report names the files it produced by their relative names, and the
+   * node describes them against the workspace it really gave the Session.
+   */
+  nodeId?: string
+  workspace?: string
+  logicalWorkspaceKey?: string
 }
 
 /** The part of an Agent's scoped tool registry this host registers into. */
@@ -2244,12 +2260,21 @@ function routerRequestTool(options: ControlToolOptions, action: 'projects' | 'di
     description: project
       ? 'Create a Project and start its PM when explicitly requested. Supply the current request ID, title and goal.'
       : 'Dispatch an explicit standalone task as a Router-owned Ticket. Its Assignment starts a Worker. Supply the current '
-        + 'human request ID, short title and goal. Work for an existing Project goes to its PM.',
+        + 'human request ID, short title and goal. Work for an existing Project goes to its PM. When the person named the '
+        + 'machine the work is to run on, also supply its node id and the exact words of the person\'s own request that '
+        + 'named it; without both the work runs on the primary node.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['requestId', 'title', 'goal'],
-      properties: { requestId: { type: 'string' }, title: { type: 'string' }, goal: { type: 'string' } },
+      properties: project
+        ? { requestId: { type: 'string' }, title: { type: 'string' }, goal: { type: 'string' } }
+        : {
+          requestId: { type: 'string' }, title: { type: 'string' }, goal: { type: 'string' },
+          targetNodeId: { type: 'string', description: 'The node the person named for this work.' },
+          targetNodeQuote: { type: 'string',
+            description: 'The exact words of the person\'s own request that named that node.' },
+        },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => textContent(value) },
     execute(args, exec) {
@@ -2258,6 +2283,11 @@ function routerRequestTool(options: ControlToolOptions, action: 'projects' | 'di
         requestId: requiredString(input.requestId, 'requestId'),
         title: requiredString(input.title, 'title'),
         goal: requiredString(input.goal, 'goal'),
+        ...(project ? {} : {
+          ...(optionalString(input.targetNodeId) === undefined ? {} : { targetNodeId: optionalString(input.targetNodeId) }),
+          ...(optionalString(input.targetNodeQuote) === undefined ? {}
+            : { targetNodeQuote: optionalString(input.targetNodeQuote) }),
+        }),
       }, exec)
     },
   }
@@ -2683,6 +2713,13 @@ function reportTool(options: ControlToolOptions): ToolDefinition {
             + 'you. Only the ids you were actually given count: an id that was not in your context is ignored, and naming '
             + 'one that was not given changes nothing.',
         },
+        artifacts: {
+          type: 'array',
+          maxItems: 20,
+          items: { type: 'string' },
+          description: 'The files this task produced, each named relative to your own workspace. The node describes them '
+            + 'itself — its size, its hash and when it was written — so name only the files that are really yours.',
+        },
       },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => textContent(value) },
@@ -2697,6 +2734,7 @@ function reportTool(options: ControlToolOptions): ToolDefinition {
         : requiredString(input.assignmentId, 'assignmentId')
       const report = { state, summary, ...(question === undefined ? {} : { question }) }
       const appliedMemoryIds = memoryIdsOf(input.appliedMemoryIds)
+      const artifacts = artifactRefsOf(options, input.artifacts)
       // The call's own id is the tool invocation's id: it identifies this very call, so the control plane can tell a
       // replayed call from a new one. The same id is reused when the call is retried after a token refresh, which is what
       // makes the retry a replay of the same call rather than a second report. A host that gives no id sends none, and
@@ -2706,6 +2744,7 @@ function reportTool(options: ControlToolOptions): ToolDefinition {
       return requestControl(options, 'POST', '/v1/tools/worker/report',
         { ticketId, ...(assignmentId === undefined ? {} : { assignmentId }), report,
           ...(appliedMemoryIds === undefined ? {} : { appliedMemoryIds }),
+          ...(artifacts === undefined ? {} : { artifacts }),
           ...(callKey === undefined ? {} : { callKey }) },
         exec)
     },
@@ -2732,6 +2771,29 @@ function memoryIdsOf(value: unknown): string[] | undefined {
     ids.push(id)
   }
   return ids
+}
+
+/**
+ * The files a report names, as this node describes them.
+ *
+ * The node computes the facts itself — the size, the hash and the timestamp — so a model cannot claim a file it never
+ * wrote. A name that leaves the Session's own workspace is not a file of this work and is not described at all, and the
+ * list is bounded so that a report never carries a catalogue.
+ */
+function artifactRefsOf(options: ControlToolOptions, value: unknown): ArtifactRef[] | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value)) throw new Error('artifacts must be an array of file names')
+  if (value.length > 20) throw new Error('artifacts may name at most 20 files')
+  if (options.workspace === undefined) return undefined
+  const refs: ArtifactRef[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'string') throw new Error('artifacts must hold file names')
+    const name = entry.trim()
+    if (name === '') continue
+    const ref = describeArtifact(options.nodeId ?? '', options.workspace, options.logicalWorkspaceKey ?? '', name)
+    if (ref !== undefined) refs.push(ref)
+  }
+  return refs.length === 0 ? undefined : refs
 }
 
 /**
@@ -2856,6 +2918,13 @@ function argumentsOf(value: unknown): Record<string, unknown> {
 function requiredString(value: unknown, name: string): string {
   if (typeof value !== 'string' || value.trim() === '') throw new Error(`${name} must be a non-empty string`)
   return value.trim()
+}
+
+/** A string, when the value is one; undefined when it is not there at all. */
+function optionalString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed === '' ? undefined : trimmed
 }
 
 /** A whole number, when the value is one. */
