@@ -29,6 +29,34 @@ export interface HttpNodePortOptions {
    * `startControlPlane` rotates the control-plane generation here and then refreshes the node's liveness.
    */
   onReconnect?: () => void
+  /**
+   * Called once every time the node's own `subscribe` stream is open.
+   *
+   * **The stream being open is what makes a node usable.** A command may be answered before the stream carries the node's
+   * own facts, and a fact the node published while nobody listened is lost for good: the node does not replay it to a
+   * control plane that arrives without a cursor. The owner therefore asks the node again once the stream is open — after a
+   * first connection that failed as well as after every reconnect — so the node publishes its status on a stream that is
+   * really carrying it.
+   *
+   * A one-shot question (`inspect`, `evidence`) opens a stream of its own; that is not the node's stream and never counts.
+   */
+  onOpen?: () => void
+  /**
+   * Called once after the subscribed stream went down and before it is reopened.
+   *
+   * A node that stopped answering is *offline*, and the owner has to say so: the flag that says the node is online is
+   * otherwise only corrected by the next heartbeat, and a command for that node would keep going out into a machine that
+   * is not there.
+   */
+  onDisconnect?: () => void
+  /**
+   * Called once when the node told this transport that the events it is missing are gone.
+   *
+   * A gap means the node restarted or that its buffer no longer reaches back far enough. The transport forgets its cursor
+   * and asks for the node's facts again, so the control plane refreshes what it missed instead of believing it received
+   * everything.
+   */
+  onGap?: () => void
 }
 
 const DEFAULT_RECONNECT_DELAY_MS = 250
@@ -110,6 +138,16 @@ export class HttpNodePort implements NodePort {
   private readonly maxReconnectDelayMs: number
   /** Assignable so an owner that builds the control plane later can still refresh it when this transport reconnects. */
   onReconnect?: () => void
+  /** Assignable so an owner can ask the node again for its facts once its stream is open. */
+  onOpen?: () => void
+  /** Assignable so an owner can record the loss of the node as soon as the stream went down. */
+  onDisconnect?: () => void
+  /** Assignable so an owner can refresh the node's facts when the node says its history no longer reaches back. */
+  onGap?: () => void
+  /** The last sequence number this transport saw from the node; the cursor it asks to resume from. */
+  private lastSeq = 0
+  /** The boot of the node's current run; the cursor names it, so a restart is told apart from a gap. */
+  private bootId = ''
   private readonly subscriptions = new Set<Subscription>()
 
   constructor(options: HttpNodePortOptions) {
@@ -129,6 +167,20 @@ export class HttpNodePort implements NodePort {
     this.reconnectDelayMs = options.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_DELAY_MS
     this.onReconnect = options.onReconnect
+    this.onOpen = options.onOpen
+    this.onDisconnect = options.onDisconnect
+    this.onGap = options.onGap
+  }
+
+  /**
+   * The node's own connection credential.
+   *
+   * It is the secret the node expects on `/commands` and `/events`, and it is the very secret the node presents when it
+   * asks the control plane for something the operator's token may not open. It is exposed so the control plane can
+   * recognise the node's own requests, and for no other reason: it is never written to a log, a schema or a console page.
+   */
+  get nodeCredential(): string {
+    return this.token
   }
 
   /**
@@ -331,6 +383,8 @@ export class HttpNodePort implements NodePort {
           process.stderr.write(`superagent node event stream failed: ${describe(error)}\n`)
           return
         }
+        // The stream is down: the node is not answering any more, and the owner has to say so before the next command
+        // goes out into a machine that is not there. The drop is recorded once, below the try, for every kind of ending.
         if (subscription.attempts === 0) {
           // One line per outage: a stream that opened and then dropped, or a first connection that never opened.
           process.stderr.write(`superagent node event stream lost, reconnecting: ${describe(error)}\n`)
@@ -338,10 +392,28 @@ export class HttpNodePort implements NodePort {
       }
       if (subscription.controller.signal.aborted || !this.subscriptions.has(subscription)) return
       if (!subscription.reconnect) return
+      // A stream that ended without an error is a drop as much as one that failed.
+      this.noteDrop(subscription)
       // An ended or failed stream counts as one drop; consecutive failures double the wait from the base delay.
       subscription.attempts += 1
       const delay = Math.min(this.reconnectDelayMs * 2 ** (subscription.attempts - 1), this.maxReconnectDelayMs)
       if (!(await this.waitBeforeRetry(subscription, delay))) return
+    }
+  }
+
+  /**
+   * Record that the node's stream went down.
+   *
+   * Only a subscribed stream counts: a one-shot question (`inspect`, `evidence`) opens a stream of its own and its end is
+   * not the node's loss.
+   */
+  private noteDrop(subscription: Subscription): void {
+    if (!subscription.reconnect) return
+    if (subscription.controller.signal.aborted || !this.subscriptions.has(subscription)) return
+    try {
+      this.onDisconnect?.()
+    } catch (error) {
+      process.stderr.write(`superagent node disconnect handler failed: ${describe(error)}\n`)
     }
   }
 
@@ -351,6 +423,15 @@ export class HttpNodePort implements NodePort {
     const wasConnected = subscription.connected
     subscription.connected = true
     subscription.attempts = 0
+    // The node's own stream is open: the node may be asked for its facts again, so it publishes them on a stream that is
+    // really carrying them. A one-shot question opens a stream of its own, and that is not the node's stream.
+    if (subscription.reconnect) {
+      try {
+        this.onOpen?.()
+      } catch (error) {
+        process.stderr.write(`superagent node open handler failed: ${describe(error)}\n`)
+      }
+    }
     if (!wasConnected) return
     try {
       this.onReconnect?.()
@@ -388,9 +469,13 @@ export class HttpNodePort implements NodePort {
   }
 
   private async consume(subscription: Subscription, onOpen?: () => void): Promise<void> {
+    const headers: Record<string, string> = { authorization: `Bearer ${this.token}`, accept: 'text/event-stream' }
+    // The cursor this transport asks to resume from. The node answers with the events it still holds, or with an
+    // explicit gap; the first connection has nothing to resume from and asks for nothing.
+    if (this.lastSeq > 0) headers['last-event-id'] = `${this.bootId}:${this.lastSeq}`
     const response = await fetch(`${this.baseUrl}/events`, {
       redirect: 'error',
-      headers: { authorization: `Bearer ${this.token}`, accept: 'text/event-stream' },
+      headers,
       signal: subscription.controller.signal,
     })
     if (!response.ok) throw new Error(`event stream rejected with HTTP ${response.status}`)
@@ -420,10 +505,21 @@ export class HttpNodePort implements NodePort {
   }
 
   private dispatch(subscription: Subscription, frame: string): void {
+    let name = ''
     const data: string[] = []
     for (const line of frame.split('\n')) {
+      if (line.startsWith('event:')) {
+        name = line.slice('event:'.length).trim()
+        continue
+      }
       if (!line.startsWith('data:')) continue
       data.push(line.slice('data:'.length).replace(/^ /, ''))
+    }
+    // A gap is the node's own word that the events this transport missed are not to be had. The transport forgets its
+    // cursor and tells its owner, so the facts of the node are asked again.
+    if (name === 'gap') {
+      this.noteGap()
+      return
     }
     if (data.length === 0) return
 
@@ -439,10 +535,35 @@ export class HttpNodePort implements NodePort {
       return
     }
     if (!this.subscriptions.has(subscription)) return
+    this.noteEvent(parsed)
     try {
       subscription.listener(parsed)
     } catch (error) {
       process.stderr.write(`superagent node event listener failed: ${describe(error)}\n`)
+    }
+  }
+
+  /**
+   * Remember what this transport has seen, so the next connection may ask to resume from there.
+   *
+   * The boot of the node is learned from its own status: it is the one fact that names the run the numbers belong to.
+   */
+  private noteEvent(event: NodeEvent): void {
+    if (event.type === 'node.status') {
+      const boot = event.status.bootId
+      if (typeof boot === 'string' && boot !== '') this.bootId = boot
+    }
+    if (event.seq > this.lastSeq) this.lastSeq = event.seq
+  }
+
+  /** Forget the cursor: the events it named are gone, and the owner has to ask for the node's facts again. */
+  private noteGap(): void {
+    this.lastSeq = 0
+    this.bootId = ''
+    try {
+      this.onGap?.()
+    } catch (error) {
+      process.stderr.write(`superagent node gap handler failed: ${describe(error)}\n`)
     }
   }
 }

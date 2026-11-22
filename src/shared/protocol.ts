@@ -881,6 +881,35 @@ export interface WorkerCreateExtension {
   readonly logicalWorkspaceKey?: string
   /** The backend inside the node that runs the Session. */
   readonly backendId?: string
+  /**
+   * The generations of the work, as the control plane counted them when it dispatched it.
+   *
+   * They are numbers and identifiers, never a credential: a node that holds them can prove that the work it is carrying
+   * belongs to *this* Assignment and to *this* life of it, even after it was away long enough for every token it had to
+   * run out. A command without them keeps the older meaning — the node knows no generation and says nothing.
+   */
+  readonly generations?: WorkerGenerations
+}
+
+/**
+ * The generations of one piece of work.
+ *
+ * A piece of work belongs to a life: the Assignment it runs, the Session that runs it and the credential that Session
+ * held. Every one of them is counted, and a fact produced under one of them may only be delivered under the very same
+ * ones. The numbers travel with the work so a node that comes back after a long disconnection can still prove which life
+ * its fact belongs to.
+ *
+ * The credential generation may be **older** than the one the Session holds now: a token that was rotated while the node
+ * was away does not make the work stale, and a durable fact produced under the older credential is still a fact about the
+ * same work. The other two may not: a replaced Assignment or a new life of the same Session is a different work.
+ */
+export interface WorkerGenerations {
+  /** The lifecycle generation of the Assignment the work runs. */
+  readonly assignmentEpoch: number
+  /** The lifecycle generation of the Session that runs the work. */
+  readonly sessionLifecycleEpoch: number
+  /** The credential generation the Session held when the work was dispatched. */
+  readonly toolTokenVersion: number
 }
 
 /**
@@ -934,3 +963,120 @@ export type MultiNodeEventEnvelope = EventEnvelope & NodeBackendFact
  * backend.
  */
 export type MultiNodeSessionRecord = SessionRecord & { readonly backendId?: string }
+
+// === MULTI-NODE OUTBOX & TOKEN EXCHANGE V1 ===
+
+/**
+ * The codes a refused node exchange answers with.
+ *
+ * They are stable, because a node has to be able to tell them apart: a stale generation may become current again after a
+ * reconnect, while a withdrawn authority never does. A node keeps a permanently refused entry in its dead-letter
+ * directory and never writes anything over the control plane's state with it.
+ */
+export const NODE_EXCHANGE_STALE_GENERATION = 'STALE_GENERATION'
+export const NODE_EXCHANGE_PERMISSION_REVOKED = 'PERMISSION_REVOKED'
+export const NODE_EXCHANGE_TARGET_NOT_FOUND = 'TARGET_NOT_FOUND'
+/**
+ * The code of a refused node exchange whose key is already recorded with another payload.
+ *
+ * It is its own code because it is neither a stale generation nor a withdrawn authority: the call happened, and it said
+ * something else. A node may not carry that one over the one that was recorded.
+ */
+export const NODE_EXCHANGE_PAYLOAD_CONFLICT = 'PAYLOAD_CONFLICT'
+
+/** The code of a refused node exchange. */
+export type NodeTokenExchangeCode =
+  | typeof NODE_EXCHANGE_STALE_GENERATION
+  | typeof NODE_EXCHANGE_PERMISSION_REVOKED
+  | typeof NODE_EXCHANGE_TARGET_NOT_FOUND
+  | typeof NODE_EXCHANGE_PAYLOAD_CONFLICT
+
+/**
+ * What a node asks for when its Session token ran out while it was away.
+ *
+ * The body names the work, never the authority: the node proves which node it is with its own connection credential, and
+ * the control plane checks the rest against its own records. The generations are what makes the request about *this*
+ * Assignment and not about another one that took its place.
+ *
+ * **All three generations are required.** The exchange route is new, so no deployment ever relied on a weaker shape of
+ * it, and a request that leaves a number out says nothing about the life it is about: a `0` is a generation of its own and
+ * is only right when the work really is in generation `0`.
+ */
+export interface NodeTokenExchangeRequest {
+  /** The node the caller claims to be; it must be the node whose credential was presented. */
+  readonly nodeId: string
+  /** The backend inside that node that runs the Worker. */
+  readonly backendId: string
+  /** The Ticket the Worker runs. */
+  readonly ticketId: string
+  /** The Assignment the Worker runs. */
+  readonly assignmentId: string
+  /** The control-plane Session of that Worker. */
+  readonly controlSessionId: string
+  /** The lifecycle generation the node believes the Assignment is in. */
+  readonly assignmentEpoch: number
+  /** The lifecycle generation the node believes the Session is in. */
+  readonly sessionLifecycleEpoch: number
+  /** The credential generation the node believes it holds. */
+  readonly toolTokenVersion: number
+}
+
+/**
+ * What a node asks when it cannot tell whether a report it sent was ever applied.
+ *
+ * The question is about one call and nothing else: the node names the work, the call and the very body it sent, and the
+ * control plane answers with what its own ledger holds. The route never applies anything and never hands out a
+ * credential — it can only say that the very same call was already recorded with the very same payload.
+ */
+export interface NodeReportConfirmRequest {
+  /** The node the caller claims to be; it must be the node whose credential was presented. */
+  readonly nodeId: string
+  /** The backend inside that node that runs the Worker. */
+  readonly backendId: string
+  /** The Ticket the report was about. */
+  readonly ticketId: string
+  /** The Assignment the report was about. */
+  readonly assignmentId: string
+  /** The id of the original call; the same call is always the same call. */
+  readonly callKey: string
+  /** The very body the node sent, so the control plane can compare the payload itself. */
+  readonly body: Record<string, unknown>
+}
+
+/**
+ * The answer to the question above.
+ *
+ * `accepted` says that the very same call was already recorded with the very same payload — so the report is a fact the
+ * control plane already holds, and the node may let it go. `accepted: false` says that it does not hold it, which is not
+ * a refusal of anything: the report may still be on its way.
+ */
+export interface NodeReportConfirmAnswer {
+  /** Whether the very same call was already recorded with the very same payload. */
+  readonly accepted: boolean
+}
+
+/**
+ * The answer of a granted exchange: a fresh Session token and the moment it runs out.
+ *
+ * The token is an ordinary Worker token: it opens the ordinary tool routes, under the ordinary rules, and it expires like
+ * every other one. The exchange grants no capability of its own.
+ */
+export interface NodeTokenExchangeAnswer {
+  /** The new Session token. */
+  readonly token: string
+  /** When the token runs out, as an ISO 8601 timestamp. */
+  readonly expiresAt: string
+}
+
+/**
+ * The counts of one node's own outbox, as the node reports them.
+ *
+ * The counts are facts about the node's own directory and never carry a body, a path or a credential: an operator reads
+ * how much is waiting and how much was kept for them, and nothing else.
+ */
+export interface NodeOutboxCounts {
+  /** How many entries are waiting to be handed over. */
+  readonly pending: number
+  /** How many entries were kept because the control plane refused them for good. */
+  readonly deadLettered: number
+}

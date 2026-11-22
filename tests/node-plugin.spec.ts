@@ -443,7 +443,14 @@ describe('readNodeEnvironment', () => {
 
   it('reads the node identity and defaults the optional values', () => {
     expect(readNodeEnvironment(base())).toEqual({ token: 'node-token', port: 47101, host: '127.0.0.1',
-      nodeId: 'local', root })
+      nodeId: 'local', root, dataDir: join(root, 'data') })
+  })
+
+  it('reads the node data directory and refuses one that is not absolute', () => {
+    expect(readNodeEnvironment({ ...base(), SUPERAGENT_NODE_DATA_DIR: join(root, 'own') }).dataDir)
+      .toBe(join(root, 'own'))
+    expect(() => readNodeEnvironment({ ...base(), SUPERAGENT_NODE_DATA_DIR: 'relative/data' }))
+      .toThrow('SUPERAGENT_NODE_DATA_DIR')
   })
 
   it('fails fast without a token, a port or a root', () => {

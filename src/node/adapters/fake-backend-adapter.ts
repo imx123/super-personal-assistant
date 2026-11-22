@@ -96,6 +96,13 @@ export class FakeBackendAdapter implements BackendAdapter {
   readonly deliveries = new Map<string, Set<string>>()
   /** The operations this backend was asked to carry out, in order; a test reads it to prove independence. */
   readonly calls: string[] = []
+  /**
+   * What every Session was asked to prepare, by its control-plane Session id.
+   *
+   * The whole request is kept, so a test can read what the control plane sent with it — the generations of the work, for
+   * instance, which are the numbers a node proves a report against.
+   */
+  readonly ensures = new Map<string, BackendEnsureInput>()
   /** Why each Session was stopped, when it was. */
   readonly stopReasons = new Map<string, string | undefined>()
   /** The runtime session id this backend hands out for every Session it runs. */
@@ -194,6 +201,7 @@ export class FakeBackendAdapter implements BackendAdapter {
 
   async ensureSession(input: BackendEnsureInput): Promise<void> {
     this.calls.push('ensure:' + input.sessionId)
+    this.ensures.set(input.sessionId, input)
     this.sessions.set(input.sessionId, { sessionId: input.sessionId, workspace: input.workspace, title: input.title,
       role: input.role, status: 'idle', counter: 0 })
     this.tokens.set(input.sessionId, input.sessionToken)

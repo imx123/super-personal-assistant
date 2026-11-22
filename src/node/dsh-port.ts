@@ -250,7 +250,10 @@ export class DshNodePort implements NodePort {
         await this.adapter.ensureSession({ sessionId: command.sessionId, workspace, title: `Worker ${command.ticketId}`,
           role: 'worker', prompt: command.prompt || command.profile.prompt, profile: command.profile,
           sessionToken: command.sessionToken, ticketId: command.ticketId, assignmentId: command.assignmentId,
-          ...(command.logicalWorkspaceKey === undefined ? {} : { logicalWorkspaceKey: command.logicalWorkspaceKey }) })
+          ...(command.logicalWorkspaceKey === undefined ? {} : { logicalWorkspaceKey: command.logicalWorkspaceKey }),
+          // The generations of the work travel with it: the node keeps them for the facts the Worker produces, so a fact
+          // that is delivered days later can still be proven to belong to this Assignment and to this life of it.
+          ...(command.generations === undefined ? {} : { generations: command.generations }) })
         break
       }
 

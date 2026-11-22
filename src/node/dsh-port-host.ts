@@ -19,9 +19,11 @@ import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { cancelled, stopBackground } from '../executor/background.ts'
 import { WORKER_REPORT_STATES, PROJECT_GATE_CONDITIONS, type ArtifactRef, type DeliveryEvidence, type GuardDenialReasonCode, type NodeStatus, type RoleProfile, type SessionInspection, type SessionStatus,
-  type RouterModel, type RouterOptions, type WorkerReportState } from '../shared/protocol.ts'
+  type RouterModel, type RouterOptions, type WorkerGenerations, type WorkerReportState } from '../shared/protocol.ts'
 import { nodeWorkspace, type DshPortEvent, type DshPortHost, type NodeSessionRole } from './dsh-port.ts'
 import { describeArtifact } from './workspace-resolver.ts'
+import { drainNodeOutbox } from './outbox-drain.ts'
+import type { NodeOutbox, OutboxDrainReport } from './outbox.ts'
 
 /** What a cancel tells the Session's jobs when the command carried no reason of its own. */
 const STOP_REASON = 'The Session was stopped'
@@ -146,12 +148,44 @@ export interface DshPortHostInput {
    * Defaults to 10 seconds, which covers a shell job's own kill timeout.
    */
   cancelTimeoutMs?: number
+  /**
+   * The node's own durable outbox.
+   *
+   * When the control plane cannot be reached, the facts the node produced are written down here instead of being lost,
+   * and they are handed over again when the control plane is back. A node without an outbox keeps the older behaviour:
+   * a failed call fails.
+   */
+  outbox?: NodeOutbox
+  /**
+   * The node's own connection credential.
+   *
+   * It is the secret the control plane already holds for this node, and it opens exactly one door: the narrow exchange a
+   * node comes back through when its Session token ran out while it was away. It is never written down, never logged and
+   * never sent as a Session token.
+   */
+  nodeToken?: string
 }
 
 /** One delivery's Input ids, registered before the backend call and ready once its message reached the inbox. */
 interface PendingDelivery {
   inputIds: string[]
   ready: boolean
+}
+
+/**
+ * The DSH host plus the duty the node's own outbox adds.
+ *
+ * The host is the narrow surface the adapter talks to; the outbox is the node's own promise that a fact the control plane
+ * never saw is not lost. The two live together here because only this host knows which Session produced which fact and
+ * which token that Session may use right now.
+ */
+export interface DshPortHostWithOutbox extends DshPortHost {
+  /**
+   * Hand every waiting entry of the node's outbox to the control plane.
+   *
+   * A node without an outbox has nothing to hand over, and the answer says so.
+   */
+  drainOutbox(): Promise<OutboxDrainReport>
 }
 
 /**
@@ -164,7 +198,7 @@ interface PendingDelivery {
  * map onto the Context's `agents`, `workspaceRegistry` and `permissionPresets` services, and `inspectSession` reports the
  * backend's state without changing it.
  */
-export function createDshPortHost(input: DshPortHostInput): DshPortHost {
+export function createDshPortHost(input: DshPortHostInput): DshPortHostWithOutbox {
   const context = input.context as Context
   const root = resolve(input.root)
   const version = input.version ?? '0.1.0'
@@ -204,6 +238,14 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHost {
    */
   const sessionGuards = new Map<string, { role: 'pm' | 'worker' | 'router' | 'manager'; assignmentId?: string;
     profile: RoleProfile }>()
+  /**
+   * The generations of the work each Session runs, as the control plane counted them when it dispatched it.
+   *
+   * They are the node's own proof that a report belongs to this Assignment and to this life of the Session: they travel
+   * with the report, and they are written into the outbox with it, so a report that is delivered days later is still
+   * delivered under the life it was produced under. They are three numbers and never a credential.
+   */
+  const sessionGenerations = new Map<string, WorkerGenerations>()
   /**
    * The tool calls the backend made, by the id the backend gave them.
    *
@@ -421,6 +463,38 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHost {
     return inputIds
   }
 
+  /**
+   * Write one report down before it is sent, and claim it for this very send.
+   *
+   * Only a report is written down: the report of a finished piece of work is a fact that must not be lost, while a
+   * question or a subscription may simply be asked again. The entry carries the work, the identity of the Session that
+   * produced it and the generations the work belongs to — never a credential — and the identity of the original call
+   * travels with it, so the control plane recognises the replay as the very same call and applies it once.
+   *
+   * The entry is written **before** the report is sent: an interruption between the request and its answer may not lose a
+   * fact that the control plane already holds.
+   */
+  const prepareDurableReport = (path: string, body: unknown, sessionId: string): string | undefined => {
+    const outbox = input.outbox
+    if (outbox === undefined) return undefined
+    if (path !== '/v1/tools/worker/report') return undefined
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) return undefined
+    const value = body as Record<string, unknown>
+    const ticketId = typeof value.ticketId === 'string' ? value.ticketId : ''
+    const assignmentId = typeof value.assignmentId === 'string' ? value.assignmentId : ''
+    const callKey = typeof value.callKey === 'string' ? value.callKey : ''
+    // A report without the identity of its call cannot be recognised as a replay, and a second report of the same work is
+    // a second fact. Such a report is not written down: it is asked again by the caller instead.
+    if (ticketId === '' || assignmentId === '' || callKey === '') return undefined
+    const generations = sessionGenerations.get(sessionId)
+    const key = outbox.enqueue({ kind: 'worker_report', path, body: value, sessionId, ticketId, assignmentId,
+      backendId: DSH_BACKEND, callKey, ...(generations === undefined ? {} : { generations }) })
+    // The claim keeps the node's own drain away from this entry while this send is in flight: one report is one fact, and
+    // it may not be on the wire twice at the same time.
+    outbox.claim(key)
+    return key
+  }
+
   /** Register the role's proxy tools once per Agent and keep their bearer credential current. */
   const installTools = (agent: unknown, details: { sessionId: string; role: 'pm' | 'worker' | 'router' | 'manager';
     sessionToken: string; ticketId?: string; assignmentId?: string; workspace?: string;
@@ -432,10 +506,26 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHost {
       return
     }
     const session = { agent, role: details.role, credential: { current: details.sessionToken } }
+    const generations = sessionGenerations.get(details.sessionId)
+    const outbox = input.outbox
+    // The node's own durable channel for the facts that must not be lost. It is named here, so the calls below know what
+    // they are for: the report is written down before it is sent and settled afterwards.
+    const durable: DurableReport | undefined = outbox === undefined ? undefined : {
+      prepare: (path, body) => prepareDurableReport(path, body, details.sessionId),
+      settle: key => { outbox.acknowledge(key) },
+      reject: (key, reason) => { outbox.deadLetterEntry(key, reason) },
+      keep: (key, reason) => { outbox.postpone(key, reason) },
+      release: key => { outbox.release(key) },
+    }
     registerControlTools(agent, { baseUrl: controlUrl, role: details.role, credential: session.credential,
       fetch: fetchImpl, ...(details.ticketId === undefined ? {} : { ticketId: details.ticketId }),
       ...(details.assignmentId === undefined ? {} : { assignmentId: details.assignmentId }),
       nodeId: input.nodeId,
+      sessionId: details.sessionId,
+      ...(outbox === undefined ? {} : { outbox }),
+      ...(input.nodeToken === undefined ? {} : { nodeToken: input.nodeToken }),
+      ...(generations === undefined ? {} : { generations }),
+      ...(durable === undefined ? {} : { durable }),
       ...(details.workspace === undefined ? {} : { workspace: details.workspace }),
       ...(details.logicalWorkspaceKey === undefined ? {} : { logicalWorkspaceKey: details.logicalWorkspaceKey }) })
     toolSessions.set(details.sessionId, session)
@@ -690,12 +780,15 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHost {
 
   return {
     async ensureSession({ sessionId, workspace, title, role, prompt, profile, sessionToken, ticketId, assignmentId,
-      logicalWorkspaceKey }) {
+      logicalWorkspaceKey, generations }) {
       const directory = nodeWorkspace(root, workspace)
       try {
         mkdirSync(directory, { recursive: true, mode: 0o700 })
         // The Session's own workspace is remembered: a path a tool names is only ever reported relative to it.
         sessionWorkspaces.set(sessionId, directory)
+        // The generations of the work are remembered with it: they are what a report of this Session is proven against.
+        // A command that names none keeps what the node already knows — the node never makes a number up.
+        if (generations !== undefined) sessionGenerations.set(sessionId, generations)
         const agent = await input.nodeRuntime.sessions.ensure(sessionId, directory, title, role, profile)
         // The role's permission comes before its tools and its first turn: a turn that started wider cannot be narrowed
         // retroactively, and the prompt below may start one.
@@ -975,6 +1068,27 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHost {
       return { nodeId: input.nodeId, backend: 'dsh', version, online: true, at: new Date().toISOString(),
         ...(capabilities === undefined ? {} : { capabilities }) }
     },
+    /**
+     * Hand every waiting entry of the node's outbox to the control plane.
+     *
+     * The entries go in the order they were produced, and each one is settled before the next is tried. A refusal with a
+     * stable code is final and the entry is kept for the operator; everything else is tried again with a bounded wait.
+     */
+    async drainOutbox(): Promise<OutboxDrainReport> {
+      const outbox = input.outbox
+      if (outbox === undefined || controlUrl === undefined) {
+        return { checked: 0, delivered: 0, pending: 0, deadLettered: 0 }
+      }
+      return drainNodeOutbox({
+        outbox,
+        baseUrl: controlUrl,
+        nodeToken: input.nodeToken ?? '',
+        tokenOf: sessionId => toolSessions.get(sessionId)?.credential.current,
+        nodeId: input.nodeId,
+        backendId: DSH_BACKEND,
+        fetch: fetchImpl,
+      })
+    },
   }
 }
 
@@ -1109,6 +1223,36 @@ interface ControlCredential {
   current: string
 }
 
+/**
+ * How the node's own outbox holds a fact that must not be lost.
+ *
+ * The four calls are the whole life of one entry: it is written down **before** the fact is sent, and it is settled
+ * afterwards — removed when the control plane took it, kept when the failure may pass, and kept for the operator when the
+ * control plane refused it for good.
+ */
+export interface DurableReport {
+  /**
+   * Write the fact down and claim it for this send.
+   *
+   * It returns the delivery key of the entry, or nothing when the fact is not one that may be written down. The body it
+   * is given is the very body that goes on the wire, so the replay carries the same identity and the same payload.
+   */
+  prepare(path: string, body: unknown): string | undefined
+  /** The control plane took the fact: the entry is gone from the outbox. */
+  settle(key: string): void
+  /** The control plane refused the fact for good: the entry is kept for the operator. */
+  reject(key: string, reason: string): void
+  /** The attempt failed for a reason that may pass: the entry stays and waits. */
+  keep(key: string, reason: string): void
+  /**
+   * Let the entry go without settling it.
+   *
+   * The entry stays exactly where it is; only the claim on it is given up, so the node's own drain may try it again. It is
+   * what happens when the attempt ended in a way nobody planned for.
+   */
+  release(key: string): void
+}
+
 /** What one control-plane proxy tool needs: where the API is, which Session it acts as, and how to reach it. */
 interface ControlToolOptions {
   baseUrl: string
@@ -1118,6 +1262,26 @@ interface ControlToolOptions {
   fetch: DshPortFetch
   ticketId?: string
   assignmentId?: string
+  /** The control-plane Session this tool acts as; the exchange names it. */
+  sessionId?: string
+  /** The node's own durable outbox, when it has one. */
+  outbox?: NodeOutbox
+  /** The node's own connection credential; it opens the exchange and nothing else. */
+  nodeToken?: string
+  /**
+   * The node's own durable channel for the facts that must not be lost.
+   *
+   * A report is written down before it is sent, so an interruption between the request and its answer may not lose a fact
+   * the control plane already holds.
+   */
+  durable?: DurableReport
+  /**
+   * The generations of the work this tool acts for, as the control plane counted them when it dispatched the work.
+   *
+   * They travel with every report, and the control plane checks them: a report of work that was replaced is not a fact
+   * about the work that is running now.
+   */
+  generations?: WorkerGenerations
   /**
    * The node's own id and the Session's own workspace.
    *
@@ -2740,12 +2904,23 @@ function reportTool(options: ControlToolOptions): ToolDefinition {
       // makes the retry a replay of the same call rather than a second report. A host that gives no id sends none, and
       // the control plane keeps its older behaviour for it.
       const callId: unknown = (exec as Partial<{ callId: unknown }>).callId
-      const callKey = typeof callId === 'string' && callId !== '' ? callId : undefined
+      // The identity of the original call. A backend that names the invocation uses its own id; a backend that names none
+      // gets one from the node — but only when the node has a durable outbox, because a report that may have to be replayed
+      // must carry the identity of the call it belongs to. The very same key travels with the replay, so the control plane
+      // recognises the replay as the same call and applies the report once.
+      const callKey = typeof callId === 'string' && callId !== ''
+        ? callId
+        : (options.outbox === undefined ? undefined : `node-report:${randomUUID()}`)
+      // The generations of the work travel with the report: they are the node's own proof of which Assignment and which
+      // life of the Session the report belongs to. They are three numbers, never a credential.
+      const generations = options.generations
       return requestControl(options, 'POST', '/v1/tools/worker/report',
         { ticketId, ...(assignmentId === undefined ? {} : { assignmentId }), report,
           ...(appliedMemoryIds === undefined ? {} : { appliedMemoryIds }),
           ...(artifacts === undefined ? {} : { artifacts }),
-          ...(callKey === undefined ? {} : { callKey }) },
+          ...(callKey === undefined ? {} : { callKey }),
+          ...(generations === undefined ? {} : { assignmentEpoch: generations.assignmentEpoch,
+            sessionLifecycleEpoch: generations.sessionLifecycleEpoch, toolTokenVersion: generations.toolTokenVersion }) },
         exec)
     },
   }
@@ -2802,20 +2977,79 @@ function artifactRefsOf(options: ControlToolOptions, value: unknown): ArtifactRe
  * A GET carries no body at all: `fetch` refuses a body on GET even when it is an empty string, so the request is built
  * per method instead of leaving an empty one in place.
  *
+ * **A fact that must not be lost is written down before it is sent.** The report of a finished piece of work is a fact:
+ * an interruption between the request and its answer would lose it, because the request may have been carried out and the
+ * answer may never have come back. The entry is on disk before the request goes out, and it is settled afterwards.
+ *
  * A `401` means the Session token expired while the task ran. The tool refreshes exactly once, adopts the new token, and
  * retries the same request. A failed refresh or a retried `401` is reported as the original refusal: the refresh request
  * never recurses, so a bad control plane cannot turn one tool call into an unbounded loop.
  */
+/**
+ * The failure of a request that never reached the control plane.
+ *
+ * It is told apart from a refusal on purpose: a refusal is an answer, and a request that never left this machine has no
+ * answer at all. A fact that must not be lost — a report of a finished piece of work — is written down in that case and
+ * handed over again later, instead of being lost with the connection.
+ */
+export class ControlTransportError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = 'ControlTransportError'
+  }
+}
+
+/** The answer a node gives when a fact is durable but not delivered yet. */
+interface QueuedFact {
+  delivered: false
+  savedLocally: true
+  deliveryKey: string
+}
+
 async function requestControl(options: ControlToolOptions, method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string,
   body: unknown, exec: { signal: AbortSignal }): Promise<unknown> {
-  const signal = exec.signal
   // The identity of this very tool invocation. The backend's own id is used when it gives one; otherwise the node names
   // the invocation itself. Either way the identity is made once and travels with the request and with the retry after a
   // token refresh, so the control plane recognises the retry as the same call: a refused call is neither audited nor
   // counted twice, and two calls that are really two calls stay two.
   const callId = toolCallIdOf(exec) ?? randomUUID()
-  const first = await sendControl(options, options.credential.current, method, path, body, signal, callId)
-  if (first.ok) return jsonOf(first)
+  // The fact is written down first: the entry exists before the request does, so an interruption may not lose it. Only a
+  // report is written down — a question or a subscription may simply be asked again.
+  const durable = options.durable
+  const durableKey = durable === undefined ? undefined : durable.prepare(path, body)
+  try {
+    return await sendReport(options, method, path, body, exec, callId, durable, durableKey)
+  } finally {
+    // The claim is given up whatever happened: an entry nobody settles may not stay claimed for ever, or the node's own
+    // drain would never try it again.
+    if (durableKey !== undefined) durable!.release(durableKey)
+  }
+}
+
+/**
+ * The request itself, once the fact is written down.
+ *
+ * It is separate from {@link requestControl} so that the claim on the entry is given up on every path out of it.
+ */
+async function sendReport(options: ControlToolOptions, method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string,
+  body: unknown, exec: { signal: AbortSignal }, callId: string, durable: DurableReport | undefined,
+  durableKey: string | undefined): Promise<unknown> {
+  const signal = exec.signal
+  let first: Awaited<ReturnType<DshPortFetch>>
+  try {
+    first = await sendControl(options, options.credential.current, method, path, body, signal, callId)
+  } catch (error) {
+    if (error instanceof ControlTransportError) {
+      // The request never reached the control plane. The fact is on disk and waits there.
+      const queued = queuedFact(durable, durableKey, error.message)
+      if (queued !== undefined) return queued
+    }
+    throw error
+  }
+  if (first.ok) {
+    if (durableKey !== undefined) durable!.settle(durableKey)
+    return jsonOf(first)
+  }
   if (first.status === 401) {
     let refreshed: string | undefined
     try {
@@ -2825,13 +3059,70 @@ async function requestControl(options: ControlToolOptions, method: 'GET' | 'POST
     }
     if (refreshed !== undefined) {
       options.credential.current = refreshed
-      const retry = await sendControl(options, refreshed, method, path, body, signal, callId)
-      if (retry.ok) return jsonOf(retry)
+      let retry: Awaited<ReturnType<DshPortFetch>>
+      try {
+        retry = await sendControl(options, refreshed, method, path, body, signal, callId)
+      } catch (error) {
+        if (error instanceof ControlTransportError) {
+          const queued = queuedFact(durable, durableKey, error.message)
+          if (queued !== undefined) return queued
+        }
+        throw error
+      }
+      if (retry.ok) {
+        if (durableKey !== undefined) durable!.settle(durableKey)
+        return jsonOf(retry)
+      }
       // At most one refresh per tool call: a retried 401 is the original refusal, not another refresh.
-      return retry.status === 401 ? refusalOf(first) : refusalOf(retry)
+      if (retry.status === 401) return settleRefusal(durable, durableKey, first)
+      return settleRefusal(durable, durableKey, retry)
     }
+    // The token is too old to renew itself. The work that must not be lost is written down instead of being thrown away,
+    // and the node asks the control plane for a fresh credential when it comes back.
+    return settleRefusal(durable, durableKey, first)
   }
-  return refusalOf(first)
+  return settleRefusal(durable, durableKey, first)
+}
+
+/**
+ * What one refusal means for the durable entry and for the caller.
+ *
+ * A refusal that will not change ends the entry: the work was withdrawn, the Assignment was replaced or the authority was
+ * revoked, and the entry is kept for the operator. A failure that may pass — a `401` that no refresh could repair, a
+ * `5xx`, a control plane that is starting — leaves the entry exactly where it is: it is on disk and it waits for the next
+ * attempt. A node without an outbox has nothing to promise, and the caller hears the plain refusal.
+ */
+async function settleRefusal(durable: DurableReport | undefined, key: string | undefined,
+  answer: { status: number; text(): Promise<string> }): Promise<unknown> {
+  if (durable === undefined || key === undefined) return refusalOf(answer)
+  if (isDefinitiveRefusal(answer.status)) {
+    durable.reject(key, `the control plane answered ${answer.status}`)
+    return refusalOf(answer)
+  }
+  durable.keep(key, `the control plane answered ${answer.status}`)
+  return { delivered: false, savedLocally: true, deliveryKey: key }
+}
+
+/**
+ * The answer of a fact that is durable but not delivered yet.
+ *
+ * It is only given when the fact really is on disk: a node without an outbox has nothing to promise, and the caller hears
+ * the plain refusal instead.
+ */
+function queuedFact(durable: DurableReport | undefined, key: string | undefined, reason: string): QueuedFact | undefined {
+  if (durable === undefined || key === undefined) return undefined
+  durable.keep(key, reason)
+  return { delivered: false, savedLocally: true, deliveryKey: key }
+}
+
+/**
+ * Whether a status is a refusal that will not change.
+ *
+ * A `401` is not one of them: the credential may be renewed and the fact delivered after all. A `400` and a `403` are: the
+ * control plane says the call itself is wrong, and asking again changes nothing.
+ */
+function isDefinitiveRefusal(status: number): boolean {
+  return status === 400 || status === 403 || status === 409 || status === 404
 }
 
 /**
@@ -2856,8 +3147,14 @@ function sendControl(options: ControlToolOptions, token: string, method: 'GET' |
   // The identity of the tool invocation travels with the request: the control plane recognises a retried call as the
   // very same call, so a refusal is neither audited nor counted twice.
   if (callId !== undefined) headers['x-superagent-call-id'] = callId
+  // A request that never left this machine is not a refusal: it is a request with no answer at all, and the caller has to
+  // be able to tell the two apart. A cancelled call keeps its own error, because that is the caller's own doing.
   return options.fetch(`${options.baseUrl}${path}`, { method, headers,
-    ...(carries ? { body: JSON.stringify(body) } : {}), signal })
+    ...(carries ? { body: JSON.stringify(body) } : {}), signal }).catch((error: unknown) => {
+    if (signal.aborted) throw error
+    throw new ControlTransportError(`The control plane could not be reached: ${
+      error instanceof Error ? error.message : String(error)}`, { cause: error })
+  })
 }
 
 /**

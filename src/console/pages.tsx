@@ -2012,6 +2012,7 @@ function TicketRow(props: { ticket: ConsoleTicket }): ReactElement {
           {ticket.assignment?.nodeId ? ` · 节点 ${ticket.assignment.nodeId}${ticket.assignment.backendId ? ` / ${ticket.assignment.backendId}` : ''}` : ''}
           {ticket.assignment?.report ? ` · 报告 ${REPORT_STATE[ticket.assignment.report.state] ?? ticket.assignment.report.state}` : ''}
           {ticket.review ? ` · ${REVIEW_STATE[ticket.review.state] ?? ticket.review.state}` : ''}
+          {ticket.stopPending ? ` · 停止待节点确认${ticket.stopPending.nodeId ? `（节点 ${ticket.stopPending.nodeId}${ticket.stopPending.backendId ? ` / ${ticket.stopPending.backendId}` : ''}）` : ''}` : ''}
         </span>
         {artifacts.length ? (
           <ul className="quiet">
@@ -2227,6 +2228,9 @@ function SessionDetail(props: { session: SessionView; title: string; projectTitl
   const interruptible = session.interruptible === true && session.currentTurn !== undefined
   const ticket = props.ticket
   const assignmentId = session.assignmentId
+  // The stop the node has not confirmed yet: the Worker may still be running, so nothing may start over it and the
+  // resume is not offered before the machine says that it stopped.
+  const stopPending = ticket?.stopPending
   // The Router's queue, on the Router's own page only: another Session has no queue of its own.
   const queue = session.role === 'router' ? (router.data?.queue ?? []) : []
 
@@ -2278,6 +2282,13 @@ function SessionDetail(props: { session: SessionView; title: string; projectTitl
         </span>
       </header>
       {unavailable !== '' ? <p className="notice failure">{unavailable}</p> : null}
+      {stopPending ? (
+        <p className="notice">
+          停止待节点确认：派工 {stopPending.assignmentId} 已经结束，但节点还没有确认 Worker 会话真的停了。
+          {stopPending.nodeId ? ` 确认在节点 ${stopPending.nodeId}${stopPending.backendId ? ` / ${stopPending.backendId}` : ''} 上等待。` : ''}
+          在确认之前不能恢复，也不能重新派工。
+        </p>
+      ) : null}
       {stopped !== undefined ? (
         <p className="notice">
           操作员于 {stampOf(stopped.at)} 请求停止会话。
@@ -2315,8 +2326,10 @@ function SessionDetail(props: { session: SessionView; title: string; projectTitl
                   <button type="button" className="action" disabled={action.state.busy || revoked || confirmingTicket}
                     title="结束整个工单：同一项目的其他工单与 Worker 不受影响。"
                     onClick={() => setConfirmingTicket(true)}>取消工单</button>
-                  <button type="button" className="action" disabled={action.state.busy || revoked}
-                    title="清除工单上人工停止的标记，让 PM 可以申请新的派工；不会自己启动任何 Worker。"
+                  <button type="button" className="action" disabled={action.state.busy || revoked || stopPending !== undefined}
+                    title={stopPending !== undefined
+                      ? '节点还没有确认那次停止：那个 Worker 可能还在跑，恢复之前必须先让它确认。'
+                      : '清除工单上人工停止的标记，让 PM 可以申请新的派工；不会自己启动任何 Worker。'}
                     onClick={() => action.run(() => write(`/v1/console/tickets/${encodeURIComponent(ticket.id)}/resume`,
                       { reason: '操作员在控制台允许了这个 Worker 恢复' }), '工单已允许恢复')}>允许恢复</button>
                 </> : null}

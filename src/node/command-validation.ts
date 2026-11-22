@@ -109,6 +109,8 @@ export function validateNodeCommand(value: unknown): NodeCommand {
       // tree, so the control plane names a scope and the node resolves it.
       optionalString(command, 'logicalWorkspaceKey', type)
       optionalString(command, 'backendId', type)
+      // The generations of the work, when the control plane named them: three counted numbers and never a credential.
+      if (command.generations !== undefined) generationsField(command.generations, `${type}.generations`)
       break
 
     // The Router belongs to no Project: it names its own Session and its own workspace, and nothing else.
@@ -220,6 +222,33 @@ function identifier(fields: Record<string, unknown>, name: string, path: string)
 
 function optionalString(fields: Record<string, unknown>, name: string, path: string): void {
   if (fields[name] !== undefined) stringField(fields, name, path)
+}
+
+/**
+ * A whole number that counts something: a generation, a version.
+ *
+ * It must be a non-negative safe integer. A generation is never negative and never a fraction, and a command that names
+ * one of them wrongly is refused before the node acts on it.
+ */
+function wholeNumberField(fields: Record<string, unknown>, name: string, path: string): number {
+  const value = fields[name]
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    invalid(`${fieldPath(path, name)} must be a whole number that is not negative`)
+  }
+  return value
+}
+
+/**
+ * The generations of one piece of work, when the command names them.
+ *
+ * All three are counted, and all three must be there: a node that knows the life of a work knows the Assignment it runs,
+ * the life of the Session and the credential it carried.
+ */
+function generationsField(value: unknown, path: string): void {
+  const generations = record(value, path)
+  wholeNumberField(generations, 'assignmentEpoch', path)
+  wholeNumberField(generations, 'sessionLifecycleEpoch', path)
+  wholeNumberField(generations, 'toolTokenVersion', path)
 }
 
 function stringArray(fields: Record<string, unknown>, name: string, path: string): readonly string[] {

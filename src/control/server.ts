@@ -11,7 +11,8 @@ import { MEMORY_SEARCH_LIMIT } from '../memory/retriever.ts'
 import { SOURCE_REF_KINDS, sourceRefKindOf, type SourceRefInput, type SourceRefKind } from '../memory/memory-scope.ts'
 import { packagePath } from '../infra/paths.ts'
 import { ROUTER_ATTACHMENT_BYTES, ROUTER_ATTACHMENT_COUNT, WORKER_REPORT_STATES,
-  type ArtifactRef, type NodeEvent, type RouterModel, type RouterTextAttachment } from '../shared/protocol.ts'
+  type ArtifactRef, type NodeEvent, type NodeReportConfirmRequest, type NodeTokenExchangeRequest, type RouterModel, type RouterTextAttachment,
+  type WorkerGenerations } from '../shared/protocol.ts'
 import { SessionTokenError } from '../shared/session-token.ts'
 import { DeploymentError, type DeploymentScope, type DeploymentSettings } from '../shared/deployment.ts'
 import { CONSOLE_BUNDLE, CONSOLE_CSP, ConsoleAssets } from './console-assets.ts'
@@ -452,6 +453,26 @@ function parseWorkerReport(value: unknown): WorkerReport {
 const TOOL_STATUS: Record<ToolCallErrorCode, number> = { unauthenticated: 401, forbidden: 403, invalid: 400 }
 
 /**
+ * The generations of one piece of work, when a report names them.
+ *
+ * All three or none: a report that carries half of them proves nothing, and the control plane would have to guess the
+ * rest. They are whole numbers that count something — never a credential.
+ */
+function parseGenerations(body: Record<string, unknown>): WorkerGenerations | undefined {
+  const names = ['assignmentEpoch', 'sessionLifecycleEpoch', 'toolTokenVersion'] as const
+  const named = names.filter(name => body[name] !== undefined)
+  if (named.length === 0) return undefined
+  if (named.length !== names.length) {
+    throw new HttpError(400, 'a report carries either all three generations or none of them')
+  }
+  return {
+    assignmentEpoch: wholeNumber(body.assignmentEpoch, 'assignmentEpoch'),
+    sessionLifecycleEpoch: wholeNumber(body.sessionLifecycleEpoch, 'sessionLifecycleEpoch'),
+    toolTokenVersion: wholeNumber(body.toolTokenVersion, 'toolTokenVersion'),
+  }
+}
+
+/**
  * The file references a report names, read as data and bounded.
  *
  * They arrive from a node, so they are read and not believed: the shape is checked, the list is bounded, and the
@@ -606,6 +627,12 @@ export class ControlPlaneServer {
       // Tool routes authenticate the acting Session, not the operator: a token issued for one PM or Worker is the only
       // authority there, so the control-plane API token must never open them (and vice versa).
       if (url.pathname.startsWith('/v1/tools/')) return await this.handleTool(req, res, url)
+      // The narrow door a node comes back through. It is authenticated by the node's *own* connection credential and by
+      // nothing else: the operator's console token never opens it, and neither does another node's credential.
+      if (url.pathname === '/v1/nodes/token/exchange') return await this.handleNodeTokenExchange(req, res)
+      // The question a node asks when it lost the answer to its report: was this very call already applied? It is a read
+      // and it hands out nothing — no token, no work, no wake-up.
+      if (url.pathname === '/v1/nodes/reports/confirm') return await this.handleNodeReportConfirm(req, res)
 
       const method = req.method ?? 'GET'
       // Authentication runs before routing, so a route added below can never forget the check. A viewer passes only for
@@ -1638,6 +1665,68 @@ export class ControlPlaneServer {
   }
 
   /**
+   * The narrow exchange a node asks for when its Session token ran out while it was away.
+   *
+   * The node proves which node it is with **its own connection credential** — the secret the control plane already holds
+   * for that node — and the operator's console token never opens this route. The body names the work; it never names the
+   * authority: the control plane checks the Assignment, the Session and the generations against its own records, and
+   * answers a refusal with a stable code the node can tell apart.
+   *
+   * **All three generations are required.** The route is new on this branch, so no deployment ever relied on a weaker
+   * shape of it, and a request that leaves a number out says nothing about the life it is about: a `0` is a generation of
+   * its own and is only right when the work really is in generation `0`. A request that does not name all three is
+   * refused as the malformed thing it is.
+   */
+  private async handleNodeTokenExchange(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if ((req.method ?? 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed')
+    const nodeId = this.control.nodeOfCredential(bearer(req.headers.authorization))
+    if (nodeId === undefined) throw new HttpError(401, 'A node connection credential is required')
+    const body = await readJson(req)
+    const request: NodeTokenExchangeRequest = {
+      nodeId: text(body.nodeId),
+      backendId: text(body.backendId),
+      ticketId: text(body.ticketId),
+      assignmentId: text(body.assignmentId),
+      controlSessionId: text(body.controlSessionId),
+      assignmentEpoch: wholeNumber(body.assignmentEpoch, 'assignmentEpoch'),
+      sessionLifecycleEpoch: wholeNumber(body.sessionLifecycleEpoch, 'sessionLifecycleEpoch'),
+      toolTokenVersion: wholeNumber(body.toolTokenVersion, 'toolTokenVersion'),
+    }
+    const answer = this.control.exchangeNodeToken(nodeId, request)
+    if (!answer.ok) return json(res, answer.status, { error: answer.reason, code: answer.code })
+    return json(res, 200, { token: answer.token, expiresAt: answer.expiresAt })
+  }
+
+  /**
+   * The question a node asks when it cannot tell whether a report it sent was ever applied.
+   *
+   * The node names the work, the call and the very body it sent; the control plane compares that body with the ledger of
+   * the reports that arrived from a node and answers with what it holds. The route applies nothing and hands out nothing:
+   * it is the one door a node may knock on when its own credential is too old to speak for the work.
+   */
+  private async handleNodeReportConfirm(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if ((req.method ?? 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed')
+    const nodeId = this.control.nodeOfCredential(bearer(req.headers.authorization))
+    if (nodeId === undefined) throw new HttpError(401, 'A node connection credential is required')
+    const body = await readJson(req)
+    const inner = body.body
+    const carried = typeof inner === 'object' && inner !== null && !Array.isArray(inner)
+      ? inner as Record<string, unknown> : {}
+    const request: NodeReportConfirmRequest = {
+      nodeId: text(body.nodeId),
+      backendId: text(body.backendId),
+      ticketId: text(body.ticketId),
+      assignmentId: text(body.assignmentId),
+      callKey: stringValue(body.callKey, 'callKey', true)!,
+      body: carried,
+    }
+    const answer = this.control.confirmNodeReport(nodeId, request, parseWorkerReport(carried.report),
+      parseAppliedMemoryIds(carried.appliedMemoryIds), parseArtifactRefs(carried.artifacts))
+    if (!answer.ok) return json(res, answer.status, { error: answer.reason, code: answer.code })
+    return json(res, 200, { accepted: answer.accepted })
+  }
+
+  /**
    * The control-plane tools a PM or Worker calls through its Session token.
    *
    * These routes exist for the node's proxy tools: the token proves which Session acts, and the kernel derives the
@@ -1989,8 +2078,11 @@ export class ControlPlaneServer {
       // for nothing.
       const appliedMemoryIds = parseAppliedMemoryIds(body.appliedMemoryIds)
       const artifacts = parseArtifactRefs(body.artifacts)
+      // The generations of the work the report was produced under, when the node named them. They are checked against
+      // the work as it is now, so a report of an Assignment that was replaced is refused.
+      const generations = parseGenerations(body)
       const ticket = this.control.workerReport(claims.sid, ticketId, assignmentId, parseWorkerReport(body.report), callKey,
-        callId, appliedMemoryIds, artifacts)
+        callId, appliedMemoryIds, artifacts, generations)
       return json(res, 200, { ticket })
     }
 

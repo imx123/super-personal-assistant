@@ -18,6 +18,7 @@
 import { randomUUID } from 'node:crypto'
 import { NODE_PROTOCOL_VERSION, type MultiNodeNodeRegistration, type NodeEvent, type NodePort, type NodeStatus } from '../shared/protocol.ts'
 import { HttpNodePort } from './http-node.ts'
+import { nodeOfCredential } from './node-credential.ts'
 import type { NodeDispatch, NodeRegistrationResult } from './node-dispatch.ts'
 import type { NodeLiveSnapshot } from './node-resolver.ts'
 
@@ -199,6 +200,14 @@ export interface NodeEntry {
   lastError: string
   /** The upstream cursor of that node. */
   cursor: NodeCursor
+  /**
+   * The registration this control plane last sent to that node.
+   *
+   * It is kept so a later registration repeats the same one: the version and the capabilities the node is told about are
+   * the control plane's own facts, and a registration the registry makes on its own must not report less than the one the
+   * kernel made.
+   */
+  registration?: MultiNodeNodeRegistration
 }
 
 export interface NodeRegistryOptions {
@@ -212,6 +221,8 @@ export interface NodeRegistryOptions {
   readonly createPort?: (node: StaticNodeConfig) => NodePort
   /** Told when a node's own stream was reopened, so the owner may refresh the facts it missed. */
   readonly onReconnect?: (nodeId: string) => void
+  /** Told when a node's own stream went down, so the owner may record the node as offline. */
+  readonly onDisconnect?: (nodeId: string) => void
   /** The clock of the registry's own facts. */
   readonly now?: () => string
 }
@@ -362,12 +373,31 @@ export class NodeRegistry implements NodeDispatch {
     if (this.closed) return
     if (this.unsubscribes.has(entry.config.nodeId)) return
     // A node that restarts between two heartbeats is only visible in the reopened stream: the owner is told, so it may
-    // refresh the facts the missed events carried.
+    // refresh the facts the missed events carried. A node whose stream went down is offline until it answers again, and
+    // the owner is told that too, so a command never goes out into a machine that is not there.
     if (entry.port instanceof HttpNodePort) {
       entry.port.onReconnect = () => { this.options.onReconnect?.(entry.config.nodeId) }
+      // The node's own stream is open: that is the moment the node may be asked for its facts again. The registration
+      // goes out **after** the stream carries it, so the status the node publishes really reaches this control plane —
+      // a status published while nobody listened is lost, and a node that is only "answered" is not a node that is there.
+      // A first connection that failed counts as well: the node is asked again when it finally comes up.
+      entry.port.onOpen = () => { void this.register(entry.config.nodeId) }
+      entry.port.onDisconnect = () => {
+        // The node stopped answering: it is offline until it says otherwise, and only that node is marked — every other
+        // node of this control plane keeps its own liveness.
+        const offline = this.entries.get(entry.config.nodeId)
+        if (offline !== undefined && offline.status !== undefined) {
+          offline.status = { ...offline.status, online: false }
+        }
+        this.options.onDisconnect?.(entry.config.nodeId)
+      }
+      // The node said the events this control plane missed are gone. It is asked to register again, so its facts are
+      // fresh; the events themselves are not invented.
+      entry.port.onGap = () => { void this.register(entry.config.nodeId) }
     }
     const unsubscribe = entry.port.subscribe(event => {
-      this.noteEvent(entry.config.nodeId, event)
+      // A replayed event is the very same event: it is not announced twice.
+      if (this.noteEvent(entry.config.nodeId, event)) return
       for (const listener of this.listeners) {
         try {
           listener(event, entry.config.nodeId)
@@ -395,24 +425,45 @@ export class NodeRegistry implements NodeDispatch {
    * The node's own status is the authority: a status that names another backend than the one this control plane
    * configured is a conflict and is recorded as one, because the work that was bound to the configured backend would run
    * somewhere else. A node that names no backend at all keeps the older behaviour.
+   *
+   * The answer says whether the event was already seen: a node that replays the events a control plane missed sends the
+   * ones it already had, and those are not announced a second time.
    */
-  private noteEvent(nodeId: string, event: NodeEvent): void {
+  private noteEvent(nodeId: string, event: NodeEvent): boolean {
     const entry = this.entries.get(nodeId)
-    if (entry === undefined) return
+    if (entry === undefined) return false
     if (event.type === 'node.status') {
+      // The status must be about the node it arrived on: a node that names another machine is not a fact about this one,
+      // and the entry of that other machine is not touched by it. Such a status is not forwarded either — the owner would
+      // read it as a fact about the node it really belongs to.
+      if (event.status.nodeId !== nodeId) return true
       entry.status = event.status
       const advertised = event.status.backendId
       if (advertised !== undefined && advertised !== '' && advertised !== entry.config.backendId) {
         entry.lastError = `The node ${nodeId} runs the backend ${advertised}, not the backend ${entry.config.backendId}`
         entry.status = { ...event.status, online: false }
-        return
+        return false
       }
       const bootId = event.status.bootId
       if (bootId !== undefined && bootId !== '' && bootId !== entry.cursor.bootId) {
         entry.cursor = { bootId, lastSeq: 0 }
       }
     }
+    // A number this control plane already has is a replay of an event it saw: it is not a new fact.
+    if (event.seq > 0 && event.seq <= entry.cursor.lastSeq) return true
     if (event.seq > entry.cursor.lastSeq) entry.cursor = { ...entry.cursor, lastSeq: event.seq }
+    return false
+  }
+
+  /**
+   * The node a connection credential belongs to, when it belongs to one of this control plane's nodes.
+   *
+   * Every credential of the list is compared, in constant time, and the answer is the node's id or nothing at all. The
+   * operator's console token is not one of them and never opens a node's own door.
+   */
+  nodeOfCredential(presented: string): string | undefined {
+    return nodeOfCredential(this.all().map(entry => ({ nodeId: entry.config.nodeId, token: entry.config.token })),
+      presented)
   }
 
   /**
@@ -420,19 +471,26 @@ export class NodeRegistry implements NodeDispatch {
    *
    * The answer says whether the node answered. The node is recorded as offline when it did not, and the reason is kept:
    * the primary is a gate for the startup, and a secondary is simply an offline node that the registry keeps trying.
+   *
+   * **An answer is not a liveness.** The primary keeps the behaviour it always had — its registration is the gate of the
+   * startup, so the answer is what says that it is there. A secondary is never called online by the answer alone: only
+   * the node's own `node.status` says that it is there, and that status arrives on the node's own stream.
    */
   async register(nodeId: string, registration?: MultiNodeNodeRegistration): Promise<NodeRegistrationResult> {
     const entry = this.entries.get(nodeId)
     if (entry === undefined) return { ok: false, reason: `This control plane has no node ${nodeId}` }
+    // The registration the kernel made is kept, so a registration the registry makes on its own repeats it: the node is
+    // told the same version and the same capabilities every time.
+    if (registration !== undefined) entry.registration = registration
     const status: NodeStatus = {
       nodeId,
       backend: entry.config.backendId as NodeStatus['backend'],
-      version: this.options.version ?? '0',
+      version: entry.registration?.version ?? this.options.version ?? '0',
       online: true,
       at: this.now(),
       capabilities: [],
     }
-    const value: MultiNodeNodeRegistration = registration ?? {
+    const value: MultiNodeNodeRegistration = entry.registration ?? {
       protocolVersion: NODE_PROTOCOL_VERSION,
       nodeId,
       backend: status.backend,
@@ -454,12 +512,20 @@ export class NodeRegistry implements NodeDispatch {
       // The node's own status is the authority. A registration only says that the node answered: the capabilities and
       // the backend it runs are facts the node reports, and a status that already carries them is never overwritten by
       // the empty ones this call could write.
+      //
+      // The **primary** keeps the behaviour it always had: its registration is the gate of the startup, and the answer
+      // is what says that the node is there. A **secondary** is never called online by an answer alone — a node that
+      // answers a command may still be a node that runs another backend than the one this control plane configured, and
+      // a node whose own status was never seen is unknown rather than online. Only the node's own `node.status` says
+      // that a secondary is there, and it says it on the stream that is open.
       const observed = entry.status
-      entry.status = observed === undefined
-        ? status
-        : { ...observed, online: observed.online !== false, at: observed.at }
-      // A node that is online has nothing to report about its last failure; a node that is not keeps the reason.
-      if (entry.status.online) entry.lastError = ''
+      if (entry.config.isPrimary) {
+        entry.status = observed === undefined
+          ? status
+          : { ...observed, online: observed.online !== false, at: observed.at }
+        // A node that is online has nothing to report about its last failure; a node that is not keeps the reason.
+        if (entry.status.online) entry.lastError = ''
+      }
       return { ok: true }
     } catch (error) {
       entry.lastError = error instanceof Error ? error.message : String(error)
@@ -474,11 +540,15 @@ export class NodeRegistry implements NodeDispatch {
    * A secondary that does not answer is not a failure of the startup — it is an offline node, and the registry keeps
    * trying it on its own rhythm. The primary is not touched here: the control plane registers it itself, because its
    * failure stops the startup.
+   *
+   * The secondaries are started on their own and are **not** waited for: a machine that is asleep must not hold the
+   * console back, and one slow node must not hold the others back either. Each of them asks its node again as soon as
+   * that node's own stream is open, and the rhythm below keeps trying the ones that are not there.
    */
   async startSecondary(): Promise<void> {
     for (const entry of this.all()) {
       if (entry.config.isPrimary) continue
-      await this.register(entry.config.nodeId)
+      void this.register(entry.config.nodeId).catch(() => {})
     }
     this.startRetry()
   }
@@ -504,11 +574,10 @@ export class NodeRegistry implements NodeDispatch {
   private async tick(): Promise<void> {
     this.retryTimer = undefined
     if (this.closed) return
-    for (const entry of this.all()) {
-      if (entry.config.isPrimary) continue
-      if (entry.status?.online === true) continue
-      await this.register(entry.config.nodeId)
-    }
+    // The nodes are asked at the same time: a machine that does not answer must not hold the other ones back, and the
+    // rhythm below stays the same for every node.
+    const waiting = this.all().filter(entry => !entry.config.isPrimary && entry.status?.online !== true)
+    await Promise.all(waiting.map(entry => this.register(entry.config.nodeId).catch(() => undefined)))
     this.scheduleRetry(this.options.retryMs ?? DEFAULT_SECONDARY_RETRY_MS)
   }
 

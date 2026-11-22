@@ -101,6 +101,14 @@ export interface ReconcileHost {
   /** Whether the node is reachable right now. */
   nodeOnline(): boolean
   /**
+   * Whether one Session's node may be reached right now.
+   *
+   * A control plane with more than one node reconciles the nodes one by one: the Sessions of a node that is offline are
+   * skipped, because an offline node cannot confirm anything and touching its Sessions would be guessing. The call is
+   * optional: a control plane with one node keeps the older behaviour.
+   */
+  sessionReachable?(session: SessionRecord): boolean
+  /**
    * Stop and archive one Session this control plane manages.
    *
    * The call is serialized with the Session's Ticket's other operations, so a cleanup never overlaps a re-dispatch of the
@@ -137,7 +145,9 @@ export class Reconciler {
   /** Run one reconciliation and report what it found. */
   async run(): Promise<ReconcileResult> {
     const at = this.host.now()
-    const sessions = this.host.sessions()
+    // The Sessions of a node that is offline are skipped: that node cannot confirm anything, and touching its Sessions
+    // would be guessing. The nodes that are there are still reconciled.
+    const sessions = this.host.sessions().filter(session => this.host.sessionReachable?.(session) ?? true)
     // An offline node cannot confirm anything, so the whole run is skipped: no Session is touched and nothing is assumed.
     if (!this.host.nodeOnline()) {
       return { at, nodeOnline: false, checked: 0, findings: [], counts: { orphans: 0, cleaned: 0, failed: 0, reported: 0 },

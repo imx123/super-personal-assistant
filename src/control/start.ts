@@ -402,9 +402,17 @@ export async function startControlPlane(options: ControlPlaneStartOptions = {}):
   const registry = configured.nodes.length === 0 ? undefined : new NodeRegistry({
     nodes: configured.nodes,
     onReconnect: nodeId => {
+      // The primary carries the Router: its stream reopening means the node may have restarted, so the generation is
+      // rotated and its liveness is asked again.
       if (nodeId !== holder.registry?.primaryNodeId) return
       holder.control?.nodeReconnected()
       void holder.control?.heartbeat().catch(() => {})
+    },
+    onDisconnect: nodeId => {
+      // The stream to that node went down: the node stopped answering, and the flag that says it is online has to be
+      // corrected before the next command goes out into a machine that is not there. Only that node is marked: every
+      // other node of the control plane keeps its own liveness.
+      holder.control?.markNodeOffline(nodeId)
     },
   })
   holder.registry = registry

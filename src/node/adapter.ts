@@ -12,7 +12,8 @@
  */
 import { NODE_CAPABILITY_DELIVERY_EVIDENCE, NODE_CAPABILITY_GIT_REVIEW_DIFF, NODE_CAPABILITY_SESSION_RESUME,
   NODE_CAPABILITY_TURN_INTERRUPT, type BackendCapabilities, type BackendKind, type BackendSessionKey, type DeliveryEvidence,
-  type NodeEvent, type NodeStatus, type RoleProfile, type RouterModel, type SessionInspection, type SessionRole } from '../shared/protocol.ts'
+  type NodeEvent, type NodeStatus, type RoleProfile, type RouterModel, type SessionInspection, type SessionRole,
+  type WorkerGenerations } from '../shared/protocol.ts'
 
 /** The omission of the keys of every member of a union, one member at a time. */
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
@@ -72,6 +73,14 @@ export interface BackendEnsureInput {
    * absolute path that would mean nothing on another machine.
    */
   readonly logicalWorkspaceKey?: string
+  /**
+   * The generations of the work, as the control plane counted them when it dispatched it.
+   *
+   * They are numbers and identifiers, never a credential. A node that holds them can prove, long after the fact, which
+   * Assignment the work belongs to and which life of the Session produced it — which is what lets a report that was made
+   * days ago and delivered days later still be a fact about the work it was made for.
+   */
+  readonly generations?: WorkerGenerations
 }
 
 /**

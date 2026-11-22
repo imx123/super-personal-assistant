@@ -922,6 +922,13 @@ export interface ConsoleTicket {
   review?: { id: string; state: string; assignmentId: string; at: string; summary?: string }
   attention?: { question: string }
   manualStop?: { scope: string; at: string }
+  /**
+   * The stop that is still waiting for the node to confirm it.
+   *
+   * The node that has to confirm it is named, so the console can say that the Worker may still be running and which
+   * machine the confirmation is waiting for.
+   */
+  stopPending?: { at: string; assignmentId: string; nodeId?: string; backendId?: string }
 }
 
 /** One Project as the console reads it. */

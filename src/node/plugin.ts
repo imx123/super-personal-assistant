@@ -6,8 +6,8 @@
  * startup) instead of degrading quietly: a node that cannot listen must not look healthy to a control plane. DSH's own
  * SIGTERM/SIGINT disposes the plugin tree, which closes the listener through the effect registered here.
  */
-import { mkdirSync } from 'node:fs'
-import { isAbsolute, resolve } from 'node:path'
+import { mkdirSync, readdirSync } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 // These augment DSH's `Context` with the services the host and the Sessions adapter use; imports are type-only.
 import type {} from '@deepseek-ai/dsh-agent'
@@ -22,6 +22,7 @@ import { DshNodePort } from './dsh-port.ts'
 import { createDshPortHost } from './dsh-port-host.ts'
 import { startNodeHttpServer } from './http-server.ts'
 import { createNodeSessions } from './node-sessions.ts'
+import { NodeOutbox } from './outbox.ts'
 
 export const name = 'dsh-superagent-node'
 
@@ -42,6 +43,13 @@ export interface NodeEnvironment {
   nodeId: string
   /** Absolute node root; every Session workspace must resolve inside it. */
   root: string
+  /**
+   * Absolute directory of the node's own data; the durable outbox lives in `<dataDir>/outbox`.
+   *
+   * It holds the facts this node produced while the control plane was not there. It is the node's own directory and
+   * nothing else is written into it.
+   */
+  dataDir: string
   /** Base URL of an independent control plane, when this node has one to register its proxy tools against. */
   controlUrl?: string
   defaultModel?: RoleModel
@@ -81,12 +89,17 @@ export function readNodeEnvironment(base: NodeJS.ProcessEnv = process.env): Node
   if (Boolean(provider) !== Boolean(model) || (!model && reasoningEffort)) {
     throw new Error('A node default model requires both provider and model')
   }
+  const requestedDataDir = env.SUPERAGENT_NODE_DATA_DIR?.trim()
+  if (requestedDataDir !== undefined && requestedDataDir !== '' && !isAbsolute(requestedDataDir)) {
+    throw new Error(`SUPERAGENT_NODE_DATA_DIR must be an absolute path: ${requestedDataDir}`)
+  }
   return {
     token,
     port,
     host: env.SUPERAGENT_NODE_HOST?.trim() || '127.0.0.1',
     nodeId: env.SUPERAGENT_NODE_ID?.trim() || 'local',
     root: resolve(requestedRoot),
+    dataDir: resolve(requestedDataDir && requestedDataDir !== '' ? requestedDataDir : join(resolve(requestedRoot), 'data')),
     ...(controlUrl === undefined ? {} : { controlUrl }),
     ...(provider && model ? { defaultModel: { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) } } : {}),
   }
@@ -102,21 +115,56 @@ export async function apply(ctx: Context): Promise<void> {
   const environment = readNodeEnvironment()
   if (environment.defaultModel) await resolveRoleModel(ctx, environment.defaultModel)
   mkdirSync(environment.root, { recursive: true, mode: 0o700 })
+  mkdirSync(environment.dataDir, { recursive: true, mode: 0o700 })
   // The node's own lifetime: a delivery already in flight is cancelled when DSH disposes this plugin.
   const lifetime = new AbortController()
   ctx.effect(() => () => { lifetime.abort() })
+  // The node's own durable outbox. A report the control plane never saw is written down here instead of being lost, and
+  // it is handed over again when the control plane is back. The outbox holds no credential of any kind.
+  const outbox = new NodeOutbox({ dataDir: environment.dataDir, nodeId: environment.nodeId,
+    onAudit: audit => {
+      ctx.logger.info('superagent node outbox %s: %s (%s)', audit.event, audit.key, audit.assignmentId)
+    } })
+  const host = createDshPortHost({ context: ctx, nodeRuntime: { sessions: createNodeSessions(ctx, {
+    signal: lifetime.signal, ...(environment.defaultModel ? { defaultModel: environment.defaultModel } : {}) }) },
+  nodeId: environment.nodeId, root: environment.root,
+  outbox,
+  nodeToken: environment.token,
+  ...(environment.controlUrl === undefined ? {} : { controlUrl: environment.controlUrl }) })
   const node = new DshNodePort({ nodeId: environment.nodeId, root: environment.root,
     // The DSH host is wrapped in the DSH adapter, and the adapter is what the node talks to: it names the backend and it
     // says what the backend can really do. The node can end one running turn of one Session and keep the rest of it, so
     // it says so; it can also say what it proves about one delivery, read from the Session's own persisted history.
-    adapter: new DshBackendAdapter(createDshPortHost({ context: ctx, nodeRuntime: { sessions: createNodeSessions(ctx, {
-      signal: lifetime.signal, ...(environment.defaultModel ? { defaultModel: environment.defaultModel } : {}) }) },
-    nodeId: environment.nodeId, root: environment.root,
-    ...(environment.controlUrl === undefined ? {} : { controlUrl: environment.controlUrl }) })) })
+    adapter: new DshBackendAdapter(host) })
   const server = await startNodeHttpServer({ node, token: environment.token, host: environment.host,
-    port: environment.port })
+    port: environment.port,
+    outboxCounts: () => ({ pending: outbox.pending().length, deadLettered: deadLetterCount(outbox) }) })
   ctx.effect(() => () => server.close().then(() => {}, (error: unknown) => {
     ctx.logger.warn('dsh-superagent-node could not close its HTTP server: %s', String(error))
   }))
+  // The outbox is drained on its own rhythm: the entries that are waiting go out as soon as the control plane answers
+  // again, and the ones it refused for good are kept for the operator.
+  const drain: ReturnType<typeof setInterval> = setInterval(() => {
+    void host.drainOutbox().catch((error: unknown) => {
+      ctx.logger.warn('superagent node could not drain its outbox: %s', String(error))
+    })
+  }, OUTBOX_DRAIN_INTERVAL_MS)
+  drain.unref?.()
+  ctx.effect(() => () => {
+    clearInterval(drain)
+    outbox.close()
+  })
   ctx.logger.info(`dsh-superagent node listening on ${server.url}`)
+}
+
+/** How often the node hands the facts it is holding to the control plane again, in milliseconds. */
+const OUTBOX_DRAIN_INTERVAL_MS = 5_000
+
+/** How many entries the node kept because the control plane refused them for good. */
+function deadLetterCount(outbox: NodeOutbox): number {
+  try {
+    return readdirSync(outbox.deadLetterPath).filter(name => name.endsWith('.json')).length
+  } catch {
+    return 0
+  }
 }

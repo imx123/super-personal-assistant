@@ -15,6 +15,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { MultiNodeNodeRegistration, NodeEvent, NodePort, NodeStatus } from '../shared/protocol.ts'
+import { nodeOfCredential } from './node-credential.ts'
 import type { NodeLiveSnapshot } from './node-resolver.ts'
 
 /**
@@ -58,6 +59,13 @@ export interface NodeDispatch {
    * node means — the primary stops the startup, a secondary does not.
    */
   register(nodeId: string, registration: MultiNodeNodeRegistration): Promise<NodeRegistrationResult>
+  /**
+   * The node a connection credential belongs to, when it belongs to one of this control plane's nodes.
+   *
+   * This is how a node proves which node it is when it asks the control plane for something the operator's token may not
+   * open. The answer is the node's id or nothing at all: a credential is never revealed, not even to its own node.
+   */
+  nodeOfCredential(presented: string): string | undefined
 }
 
 /**
@@ -69,9 +77,12 @@ export class SingleNodeDispatch implements NodeDispatch {
   /**
    * @param statusOf - the node's own last status, when it reported one. A node that never answered is *unknown*, not
    * offline: the older behaviour let a command go out to a node whose status was not known yet.
+   * @param credential - the node's own connection credential, when the transport knows it. It is what lets the node prove
+   * which node it is; it is never written anywhere a reader could see it.
    */
   constructor(private readonly port: NodePort, readonly primaryNodeId: string,
-    readonly primaryBackendId: string = 'dsh', private readonly statusOf?: () => NodeStatus | undefined) {}
+    readonly primaryBackendId: string = 'dsh', private readonly statusOf?: () => NodeStatus | undefined,
+    private readonly credential?: string) {}
 
   portFor(nodeId: string): NodePort | undefined {
     return nodeId === this.primaryNodeId ? this.port : undefined
@@ -132,5 +143,15 @@ export class SingleNodeDispatch implements NodeDispatch {
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : String(error) }
     }
+  }
+
+  /**
+   * The node a connection credential belongs to, when it belongs to this control plane's one node.
+   *
+   * The comparison is constant-time, and a credential of another length is refused without a comparison at all.
+   */
+  nodeOfCredential(presented: string): string | undefined {
+    if (this.credential === undefined || this.credential === '') return undefined
+    return nodeOfCredential([{ nodeId: this.primaryNodeId, token: this.credential }], presented)
   }
 }

@@ -27,10 +27,12 @@ import { scopeOf, type MemoryCaller, type MemorySourceRecord, type SourceRefInpu
 import { redact } from '../infra/redact.ts'
 import { dataFence } from '../infra/text.ts'
 import { NODE_CAPABILITY_DELIVERY_EVIDENCE, NODE_CAPABILITY_TURN_INTERRUPT, NODE_ERROR_UNSUPPORTED_CAPABILITY, NODE_PROTOCOL_VERSION, NodeRefusalError, NodeUnconfirmedError, PROJECT_GATE_CONDITIONS,
-  GUARD_DENIAL_REASON_CODES, type ArtifactRef, type BackendKind, type DeliveryEvidence, type GuardDenialReasonCode, type ProjectGateCondition } from '../shared/protocol.ts'
-import type { ConsoleRuntimeSettings, NodeCommand, NodeEvent, NodePort, NodeRegistration, NodeStatus, OperatorStop, ReviewDiffResult, RoleProfile, RouterModel,
+  GUARD_DENIAL_REASON_CODES, NODE_EXCHANGE_PAYLOAD_CONFLICT, NODE_EXCHANGE_PERMISSION_REVOKED, NODE_EXCHANGE_TARGET_NOT_FOUND,
+  type ArtifactRef, type BackendKind, type DeliveryEvidence, type GuardDenialReasonCode, type ProjectGateCondition } from '../shared/protocol.ts'
+import type { ConsoleRuntimeSettings, NodeCommand, NodeEvent, NodePort, NodeRegistration, NodeReportConfirmRequest, NodeStatus,
+  OperatorStop, ReviewDiffResult, RoleProfile, RouterModel,
   RouterOptions, RouterTextAttachment,
-  SessionInspection, SessionRecord, SessionStatus, GuardDenialFacts, ToolFact } from '../shared/protocol.ts'
+  SessionInspection, SessionRecord, SessionStatus, GuardDenialFacts, ToolFact, WorkerGenerations } from '../shared/protocol.ts'
 import { issueSessionToken, verifySessionToken, type SessionTokenClaims } from '../shared/session-token.ts'
 import { workspaceDirectory } from '../shared/workspace-path.ts'
 import { AuditRecorder, type AuditActor } from './console-audit.ts'
@@ -51,6 +53,9 @@ import { pmReportKey, pmReportMessage, type PmReportFacts } from './pm-report.ts
 import { NodeBindings, type AssignmentTarget } from './node-bindings.ts'
 import { KNOWN_NODE_BACKENDS } from './node-registry.ts'
 import { SingleNodeDispatch, type NodeDispatch } from './node-dispatch.ts'
+import { InboundReportDedup } from './inbound-report-dedup.ts'
+import { PendingNodeStops } from './pending-stops.ts'
+import { decideNodeTokenExchange, type NodeTokenExchangeRequest } from './node-token-exchange.ts'
 import { SingleNodeResolver, assignmentEpochOf } from './node-resolver.ts'
 import { ReportCoordinator, CoordinationTargetUnavailableError, notificationStateOf, projectReportKindOf,
   type CoordinationDeliveryRow, type CoordinationDeliveryView, type PmProjectReportKind } from './report-coordinator.ts'
@@ -1399,6 +1404,13 @@ export interface ConsoleTicket {
   attention?: { question: string }
   /** The stop that keeps a new Assignment from starting. */
   manualStop?: { scope: string; at: string }
+  /**
+   * The stop that is still waiting for the node to confirm it.
+   *
+   * The Assignment ended, but nobody confirmed that its Worker Session really stopped: the node that has to confirm it is
+   * named, so a person sees that the Ticket is not a stopped one yet and which machine the confirmation is waiting for.
+   */
+  stopPending?: { at: string; assignmentId: string; nodeId?: string; backendId?: string }
 }
 
 /** One Project as the console reads it, with the Tickets that belong to it. */
@@ -1530,6 +1542,13 @@ interface ReportPlan {
   facts?: PmReportFacts
   /** The ledger entry of the report call, when the call had one. */
   ledgerKey?: Key<ReportCallRecord>
+  /**
+   * The identity of the report call in the control plane's own ledger of the reports that arrived from a node.
+   *
+   * It is what the "the superior was woken" flag is written on, so a replay of the call finds the flag set and asks
+   * nothing of the superior again.
+   */
+  reportKey?: { readonly ticketId: string; readonly assignmentId: string; readonly reportIdempotencyKey: string }
 }
 
 /**
@@ -2022,6 +2041,10 @@ export class ControlPlane {
    * machine, and an Assignment is not carried to a node that does not hold its files.
    */
   private readonly bindings: NodeBindings
+  /** The ledger of the reports that arrived from a node; it makes a replayed report one fact. */
+  private readonly dedup: InboundReportDedup
+  /** The stops that wait for a node to confirm them. */
+  private readonly pendingStops: PendingNodeStops
   /**
    * The live state: the read-only projection of what this control plane holds right now.
    *
@@ -2163,6 +2186,8 @@ export class ControlPlane {
   private readonly stopStates = new Map<string, PmStopState>()
   /** The Sessions a stop is in flight for, so no message and no re-ensure brings them back while they are stopping. */
   private readonly stoppingSessions = new Set<string>()
+  /** The stops that are being confirmed again right now, so a second reconnect does not confirm them twice. */
+  private readonly retryingStops = new Set<string>()
   /**
    * How many times one Session was resumed, by Session id.
    *
@@ -2309,9 +2334,18 @@ export class ControlPlane {
       // The bindings live in this control plane's own file: the node the Router lives on and the node every Assignment
       // runs on are facts of the deployment, and they are written down before anything acts on them.
       this.bindings = new NodeBindings(this.store, { now: () => this.now() })
+      // The ledger of the reports that arrived from a node. It lives in the control plane's own file, so a report that
+      // was written always has its entry and an entry that exists always names a report that exists.
+      this.dedup = new InboundReportDedup(this.store, { now: () => this.now() })
+      // The stops that wait for a node to confirm them. A stop asked for while its node was away is not lost: it is
+      // asked again as soon as that node answers, and it is never carried to another one.
+      this.pendingStops = new PendingNodeStops(this.store, { now: () => this.now() })
       // The seam every command goes through. A deployment without a static node list keeps the one node it always had.
+      // The node's own connection credential is what lets that node prove which node it is; a transport that has none
+      // (the in-process fake node of a test) simply cannot prove anything.
+      const credential = (options.node as { nodeCredential?: string }).nodeCredential
       this.dispatch = options.nodes ?? new SingleNodeDispatch(options.node, options.nodeId, CONTROL_BACKEND,
-        () => this.nodes.get(options.nodeId))
+        () => this.nodes.get(options.nodeId), credential)
       // The trust of the node starts a new generation: this control plane cannot prove that the connection it had before
       // is still there, so it never claims to trust a node it did not register itself.
       this.trustEpoch = this.advanceTrustEpoch(this.nodeGeneration)
@@ -2632,8 +2666,9 @@ export class ControlPlane {
       })
       this.loadSessions()
       // Every node's own stream is read here: the events of two nodes are told apart by the node that sent them, and
-      // neither stream is suppressed because of the other.
-      this.unsubscribe = this.dispatch.subscribe(event => { this.receive(event) })
+      // neither stream is suppressed because of the other. The node the event arrived on is carried along, so a status
+      // is only applied to the machine whose own stream carried it.
+      this.unsubscribe = this.dispatch.subscribe((event, nodeId) => { this.receive(event, 'node', nodeId) })
       // The outbox knows the six kinds now: each of them re-reads its own authority before a delivery is sent again, and
       // rebuilds its own message for that attempt. The registration comes last, because every handler needs the module
       // that owns the work.
@@ -2716,6 +2751,25 @@ export class ControlPlane {
     const ticket = this.ticketOfAssignment(record.assignmentId)
     return { assignmentEpoch: ticket === undefined ? 0 : assignmentEpochOf(ticket, record.assignmentId),
       toolTokenVersion }
+  }
+
+  /**
+   * The generations of one piece of work, as this control plane counts them right now.
+   *
+   * The Assignment's own generation is the one the work is dispatched under, the Session's lifecycle is the life it lives
+   * in, and the credential generation is the one the token of that Session carries. A node that holds these can prove that
+   * a fact it produced belongs to this very work — even when the fact reaches the control plane much later, under another
+   * credential and from another process.
+   *
+   * They are numbers and identifiers; no credential ever travels with them.
+   */
+  private generationsOfWork(sessionId: string, assignmentEpoch: number | undefined): WorkerGenerations {
+    const epochs = this.targetEpochs(sessionId)
+    return {
+      assignmentEpoch: assignmentEpoch ?? epochs.assignmentEpoch,
+      sessionLifecycleEpoch: this.sessionLifecycleEpoch(sessionId),
+      toolTokenVersion: epochs.toolTokenVersion,
+    }
   }
 
   /**
@@ -3330,9 +3384,9 @@ export class ControlPlane {
    * transition and announces it with the same `node.status` shape, keeping every field of the last known status. An
    * already offline node only has its timestamp refreshed, so a failing loop does not repeat the same event forever.
    */
-  markNodeOffline(): NodeStatus {
-    const previous = this.nodes.get(this.options.nodeId)
-    const status: NodeStatus = { ...(previous ?? this.defaultNodeStatus()), online: false, at: this.now() }
+  markNodeOffline(nodeId: string = this.options.nodeId): NodeStatus {
+    const previous = this.nodes.get(nodeId)
+    const status: NodeStatus = { ...(previous ?? this.defaultNodeStatus(nodeId)), nodeId, online: false, at: this.now() }
     if (previous?.online === false) {
       this.nodes.set(status.nodeId, status)
       return status
@@ -3354,8 +3408,8 @@ export class ControlPlane {
     this.applyNodeStatus({ ...(previous ?? this.defaultNodeStatus()), online: true, at: this.now() })
   }
 
-  private defaultNodeStatus(): NodeStatus {
-    return { nodeId: this.options.nodeId, backend: this.backendKindOfNode(this.dispatch.primaryNodeId), version: this.version,
+  private defaultNodeStatus(nodeId: string = this.options.nodeId): NodeStatus {
+    return { nodeId, backend: this.backendKindOfNode(nodeId), version: this.version,
       online: true, at: this.now(), capabilities: [] }
   }
 
@@ -5838,6 +5892,100 @@ export class ControlPlane {
   }
 
   /**
+   * The node a connection credential belongs to, when it belongs to one of this control plane's nodes.
+   *
+   * The operator's console token is not one of them: the two live in different worlds and never stand in for one
+   * another. The answer is the node's id or nothing at all — a credential is never revealed, not even to its own node.
+   */
+  nodeOfCredential(presented: string): string | undefined {
+    return this.dispatch.nodeOfCredential(presented)
+  }
+
+  /**
+   * Exchange a node's own connection credential for a fresh Session token of one Worker it already runs.
+   *
+   * This is the narrow door a node comes back through after a long disconnection: the ordinary refresh route reads the
+   * Session token itself, and a token that ran out while the node was away is exactly the credential the node cannot
+   * present. The node proves which node it is with its own connection credential, and the control plane checks the rest
+   * against its own records: the Assignment must still be the current one, the Session must still be its Worker, and the
+   * authority must not have been withdrawn.
+   *
+   * What is granted is an ordinary Worker token. The exchange opens no route of its own, and it does not extend the
+   * credential that ran out: a new generation is issued, and every ordinary route keeps verifying freshness strictly.
+   */
+  exchangeNodeToken(authenticatedNodeId: string, request: NodeTokenExchangeRequest):
+    { ok: true; token: string; expiresAt: string }
+    | { ok: false; status: number; code: string; reason: string } {
+    const decision = decideNodeTokenExchange(authenticatedNodeId, request, {
+      ticket: ticketId => this.store.tickets.get(ticketId),
+      ticketOfAssignment: assignmentId => this.ticketOfAssignment(assignmentId),
+      session: sessionId => this.sessions.get(sessionId),
+      targetOfAssignment: assignmentId => this.bindings.target(assignmentId),
+      assignmentEpochOf: (ticket, assignmentId) => assignmentEpochOf(ticket, assignmentId),
+      sessionLifecycleEpoch: sessionId => this.sessionLifecycleEpoch(sessionId),
+      backendOfNode: nodeId => this.dispatch.backendOf(nodeId),
+    })
+    if (!decision.ok) {
+      return { ok: false, status: decision.status, code: decision.code, reason: decision.reason }
+    }
+    // The credential is replaced and nothing else: the Session keeps its role, its Assignment, its node and its backend.
+    const token = this.refreshToolToken(decision.sessionId)
+    const claims = this.verifyToolToken(token)
+    return { ok: true, token, expiresAt: new Date(claims.exp * 1000).toISOString() }
+  }
+
+  /**
+   * Say whether the very same report call was already applied.
+   *
+   * A node that lost the answer to its report cannot tell whether the control plane holds the fact or not, and that
+   * difference decides whether the node may let the report go. The question is asked about one call and nothing else, and
+   * the answer is read from the ledger of the reports that arrived from a node.
+   *
+   * **It is a read and nothing else.** Nothing is applied, nobody is woken and no credential is handed out: a node may
+   * therefore ask it about work that is over, and it learns whether the fact is already there and nothing else. A report
+   * that was never applied is not applied by the question either — it is still the node's to send.
+   */
+  confirmNodeReport(authenticatedNodeId: string, request: NodeReportConfirmRequest, report: WorkerReport,
+    appliedMemoryIds: readonly string[] | undefined, artifacts: readonly ArtifactRef[] | undefined):
+    { ok: true; accepted: boolean }
+    | { ok: false; status: number; code: string; reason: string } {
+    if (request.nodeId !== authenticatedNodeId) {
+      return { ok: false, status: 403, code: NODE_EXCHANGE_PERMISSION_REVOKED,
+        reason: `This credential belongs to the node ${authenticatedNodeId}, not to the node ${request.nodeId}` }
+    }
+    const ticket = this.store.tickets.get(request.ticketId)
+    if (ticket === undefined) {
+      return { ok: false, status: 404, code: NODE_EXCHANGE_TARGET_NOT_FOUND,
+        reason: `There is no Ticket ${request.ticketId}` }
+    }
+    const owned = this.ticketOfAssignment(request.assignmentId)
+    if (owned === undefined || owned.id !== request.ticketId) {
+      return { ok: false, status: 404, code: NODE_EXCHANGE_TARGET_NOT_FOUND,
+        reason: `The Assignment ${request.assignmentId} does not belong to the Ticket ${request.ticketId}` }
+    }
+    const prior = this.dedup.lookup(request.ticketId, request.assignmentId, request.callKey)
+    // The call was never recorded: the control plane does not hold this fact. That is not a refusal of anything — the
+    // report may still be on its way, and the node may still send it.
+    if (prior === undefined) return { ok: true, accepted: false }
+    // The fact belongs to the node and the backend that produced it: another machine's report is not this one's.
+    if (prior.nodeId !== request.nodeId || prior.backendId !== request.backendId) {
+      return { ok: false, status: 403, code: NODE_EXCHANGE_PERMISSION_REVOKED,
+        reason: `The report was recorded by the node ${prior.nodeId} and the backend ${prior.backendId}` }
+    }
+    // The payload is compared by the control plane itself: it hashes the very body the node sent, with the very same
+    // rules it used when it applied the report. A call that was recorded with another payload is a conflict, and the node
+    // may not carry it over the one that was recorded.
+    const files = this.artifactsOf(request.assignmentId, artifacts)
+    const digest = reportPayloadHash(request.ticketId, request.assignmentId,
+      files.length === 0 ? report : { ...report, artifacts: files }, appliedMemoryIds ?? [])
+    if (digest !== prior.payloadHash) {
+      return { ok: false, status: 409, code: NODE_EXCHANGE_PAYLOAD_CONFLICT,
+        reason: 'This report call was already recorded with a different payload; it cannot be reused' }
+    }
+    return { ok: true, accepted: true }
+  }
+
+  /**
    * Retire the Session's current token and issue the next generation.
    *
    * The record's `tokenVersion` advances and is persisted before the new token exists, so a restart cannot resurrect an
@@ -6369,6 +6517,7 @@ export class ControlPlane {
     const settled = await this.settleStopWork(work)
     if (settled.state === 'stopped') {
       this.setStopState(ticketId, { assignmentId, state: 'stopped' })
+      this.pendingStops.clear(ticketId, assignmentId)
       return { stopped: true }
     }
     if (settled.state === 'pending') {
@@ -6376,11 +6525,77 @@ export class ControlPlane {
       const timeoutMs = this.options.stopCleanupTimeoutMs ?? STOP_CLEANUP_TIMEOUT_MS
       const error = this.noteUnconfirmedStop(ticketId, assignmentId,
         `The Worker Session did not stop within ${timeoutMs} ms`)
+      this.notePendingStop(ticketId, assignmentId)
       return { stopped: false, error }
     }
     const error = this.stopDiagnostic(ticketId, assignmentId, settled.error)
     this.setStopState(ticketId, { assignmentId, state: 'failed', error })
+    this.notePendingStop(ticketId, assignmentId)
     return { stopped: false, error }
+  }
+
+  /**
+   * Write the wait for a node's confirmation down.
+   *
+   * The wait names the node that has to confirm the stop — the machine the Assignment was pinned to — so the stop is asked
+   * again on that machine and on no other one. A stop of an Assignment that was never pinned to a node of its own is not
+   * waited for: the single-node deployment confirms its stops in place.
+   */
+  private notePendingStop(ticketId: string, assignmentId: string): void {
+    const target = this.bindings.target(assignmentId)
+    if (target === undefined) return
+    this.pendingStops.record({ ticketId, assignmentId, nodeId: target.nodeId, backendId: target.backendId,
+      sessionId: `worker-${assignmentId}`, requestedAt: this.now() })
+  }
+
+  /**
+   * Ask a node that came back to confirm the stops that were waiting for it.
+   *
+   * The wait is only acted on when it still belongs to the Ticket's current Assignment and when the Ticket still says the
+   * stop is open: a stop that was confirmed in the meantime, or one whose Assignment was replaced, is forgotten rather
+   * than applied to a life that is over. The retry goes to the node the Assignment was pinned to, and to no other one.
+   */
+  private async retryPendingStops(nodeId: string): Promise<void> {
+    for (const stop of this.pendingStops.ofNode(nodeId)) {
+      const ticket = this.store.tickets.get(stop.ticketId)
+      if (ticket === undefined) {
+        this.pendingStops.clear(stop.ticketId, stop.assignmentId)
+        continue
+      }
+      const latest = ticket.assignments.at(-1)
+      if (latest === undefined || latest.id !== stop.assignmentId) {
+        // The Assignment was replaced while the stop waited: the old stop belongs to a life that is over.
+        this.pendingStops.clear(stop.ticketId, stop.assignmentId)
+        continue
+      }
+      if (!this.stopUnconfirmed(ticket, stop.assignmentId)) {
+        // The node confirmed the stop in the meantime; there is nothing left to wait for.
+        this.pendingStops.clear(stop.ticketId, stop.assignmentId)
+        continue
+      }
+      try {
+        const claim = `${stop.ticketId}:${stop.assignmentId}`
+        if (this.retryingStops.has(claim)) continue
+        this.retryingStops.add(claim)
+        try {
+          await this.withTicketOperation(stop.ticketId, async () => {
+            const outcome = await this.settleStop(stop.ticketId, stop.assignmentId, cleanups => {
+              this.engine.reconfirmStoppedWorkerByOperator(stop.ticketId, stop.assignmentId,
+                { reason: 'the node came back and the stop is confirmed again', cleanups })
+            })
+            const record = this.sessions.get(stop.sessionId)
+            if (record === undefined) return
+            if (outcome.stopped) this.confirmOperatorStop(record)
+            else this.failOperatorStop(record, outcome.error)
+          })
+        } finally {
+          this.retryingStops.delete(claim)
+        }
+      } catch (error) {
+        // The retry itself failed: the wait stays, and it is asked again the next time the node answers.
+        process.stderr.write(`superagent control-plane could not confirm a pending stop: ${messageOf(error)}\n`)
+      }
+    }
   }
 
   /**
@@ -6566,7 +6781,7 @@ export class ControlPlane {
    */
   workerReport(sessionId: string, ticketId: string, assignmentId: string | undefined, report: WorkerReport,
     callKey?: string, toolCallId?: string, appliedMemoryIds?: readonly string[],
-    artifacts?: readonly ArtifactRef[]): Ticket {
+    artifacts?: readonly ArtifactRef[], generations?: WorkerGenerations): Ticket {
     const record = this.requireToolSession(sessionId, 'worker')
     const own = record.assignmentId
     if (!own) throw new ToolCallError('forbidden', 'This Worker Session has no Assignment')
@@ -6587,6 +6802,10 @@ export class ControlPlane {
     if (!current || current.id !== own) {
       throw new ToolCallError('invalid', `Assignment ${own} is not current for Ticket ${ticketId}`)
     }
+    // The generations the report carries are checked against the work as it is now: a report of an Assignment that was
+    // replaced, or of a life of the Session that ended, is not a fact about the work that is running. The credential
+    // generation may be older — a token that was rotated while the node was away does not make the report stale.
+    if (generations !== undefined) this.assertReportGenerations(sessionId, own, generations)
     // The files the report names are facts about this work only when they belong to this Assignment: the node has to be
     // the one the Assignment runs on, the scope has to be its own, and the name has to stay inside the workspace. A file
     // that does not is not described at all — the report itself still stands.
@@ -6596,8 +6815,16 @@ export class ControlPlane {
     const key = callKey !== undefined && callKey.trim() !== ''
       ? reportCallKey(sessionId, own, callKey.trim())
       : undefined
+    // The id of the original call, as the node sent it. It is the second half of the key of the control plane's own
+    // ledger of the reports that arrived from a node: the work and the call together name one fact, so a report a node
+    // replays after a lost answer is recognised as the very same call and never applied twice.
+    const reportKey = callKey !== undefined && callKey.trim() !== '' ? callKey.trim() : undefined
     // A call that was already recorded is a replay, and it is recognised before the work is checked again: a report that
     // ended its own Ticket leaves nothing to check, and the call still has to be answered as the call it was.
+    if (reportKey !== undefined) {
+      const prior = this.dedup.lookup(ticketId, own, reportKey)
+      if (prior !== undefined) return this.answerReportReplay(ticket, own, report, prior.payloadHash, payloadHash)
+    }
     if (key !== undefined) {
       const prior = this.store.get(key)
       if (prior !== undefined) return this.answerReportReplay(ticket, own, report, prior.payloadHash, payloadHash)
@@ -6634,6 +6861,19 @@ export class ControlPlane {
             plan: undefined as ReportPlan | undefined }
         }
       }
+      // The ledger of the reports that arrived from a node is written in the same transaction as the report itself: a
+      // report that was written always has its entry, and an entry that exists always names a report that exists. A
+      // key that is already there is a replay — a different payload under the same key is a conflict and is refused
+      // rather than written over the first one.
+      if (reportKey !== undefined) {
+        const claim = this.dedup.claim(ticketId, own, reportKey, payloadHash, resolved.handle.binding.nodeId,
+          resolved.handle.binding.backendId, report.state)
+        if (!claim.ok) throw new ToolCallError('invalid', claim.reason)
+        if (claim.replay) {
+          return { ticket: this.store.tickets.get(ticketId) ?? ticket, replay: true as const, prior: undefined,
+            plan: undefined as ReportPlan | undefined }
+        }
+      }
       const written = this.engine.report(ticketId, files.length === 0 ? report : { ...report, artifacts: files })
       // The memories the report names are the ones the task really used — but only the ones that were really in front of
       // it. The service compares the names with the ledger of the injection it wrote itself, so an id the task never
@@ -6661,7 +6901,8 @@ export class ControlPlane {
       // The delivery of the report is planned in the same transaction as the report itself: a report that was written
       // always has its delivery work, and a delivery work always names a report that exists.
       return { ticket: written, replay: false as const, prior: undefined,
-        plan: this.planReportDelivery(written, own, key) }
+        plan: this.planReportDelivery(written, own, key,
+          reportKey === undefined ? undefined : { ticketId, assignmentId: own, reportIdempotencyKey: reportKey }) }
     })
     if (outcome.replay) {
       // The call was already recorded: the work is not done twice, and the PM is not woken twice.
@@ -6678,8 +6919,40 @@ export class ControlPlane {
       targetId: own, detail: `${ticket.title} · ${report.summary}` })
     // The work is over, so the memories it really used are counted — and only then: a progress report adds nothing.
     this.creditAppliedMemories(outcome.ticket, own)
-    this.carryOutReportDelivery(outcome.ticket, own, outcome.plan, key)
+    this.carryOutReportDelivery(outcome.ticket, own, outcome.plan, key,
+      reportKey === undefined ? undefined : { ticketId, assignmentId: own, reportIdempotencyKey: reportKey })
     return outcome.ticket
+  }
+
+  /**
+   * Check the generations a report carries against the work as it is now.
+   *
+   * The Assignment must be in the very generation the report was produced under, and the Session must be in the very life
+   * it was produced in: a `0` is a generation of its own and is only right when the work really is in generation `0`.
+   *
+   * The credential generation may be **older** than the one the Session holds now. A token that was rotated while the node
+   * was away does not make the report stale, and a durable report has to survive that rotation — that is the whole reason
+   * the generations travel with the work.
+   */
+  private assertReportGenerations(sessionId: string, assignmentId: string, generations: WorkerGenerations): void {
+    const record = this.sessions.get(sessionId)
+    const ticket = this.ticketOfAssignment(assignmentId)
+    if (record === undefined || ticket === undefined) return
+    const epoch = assignmentEpochOf(ticket, assignmentId)
+    if (generations.assignmentEpoch !== epoch) {
+      throw new ToolCallError('invalid',
+        `The Assignment ${assignmentId} is in generation ${epoch}, not in generation ${generations.assignmentEpoch}`)
+    }
+    const lifecycle = this.sessionLifecycleEpoch(sessionId)
+    if (generations.sessionLifecycleEpoch !== lifecycle) {
+      throw new ToolCallError('invalid',
+        `The Session ${sessionId} is in lifecycle ${lifecycle}, not in lifecycle ${generations.sessionLifecycleEpoch}`)
+    }
+    const current = record.tokenVersion ?? 0
+    if (generations.toolTokenVersion > current) {
+      throw new ToolCallError('invalid',
+        `The Session ${sessionId} is at credential generation ${current}, not at generation ${generations.toolTokenVersion}`)
+    }
   }
 
   /**
@@ -6740,7 +7013,10 @@ export class ControlPlane {
    * The flag is what makes the wake-up happen once: a replay of the same call finds it set and asks nothing of the PM. It
    * is written after the wake-up settled, so a delivery that failed leaves the flag unset and a later call may try again.
    */
-  private markReportNotified(key: Key<ReportCallRecord> | undefined): void {
+  private markReportNotified(key: Key<ReportCallRecord> | undefined, reportKey?: ReportPlan['reportKey']): void {
+    if (reportKey !== undefined) {
+      this.dedup.markNotified(reportKey.ticketId, reportKey.assignmentId, reportKey.reportIdempotencyKey)
+    }
     if (key === undefined) return
     const record = this.store.get(key)
     if (record === undefined || record.notified) return
@@ -6787,11 +7063,12 @@ export class ControlPlane {
    * The plan is written inside the report's own transaction, so a report that was written always has its delivery work.
    */
   private planReportDelivery(ticket: Ticket, assignmentId: string,
-    ledgerKey?: Key<ReportCallRecord>): ReportPlan {
+    ledgerKey?: Key<ReportCallRecord>, reportKey?: ReportPlan['reportKey']): ReportPlan {
     const report = latestAssignment(ticket)?.report
     if (report === undefined) {
       return { state: 'skipped', reason: 'the report is no longer the current one of its Assignment',
-        ...(ledgerKey === undefined ? {} : { ledgerKey }) }
+        ...(ledgerKey === undefined ? {} : { ledgerKey }),
+        ...(reportKey === undefined ? {} : { reportKey }) }
     }
     const facts = this.reportFacts(ticket, assignmentId, report)
     const result = this.reports.planReport(facts, pmReportMessage(facts))
@@ -6800,7 +7077,8 @@ export class ControlPlane {
       // on the result when the Project is active again, and only then.
       this.store.set(KV.control.deferredPmReport(ticket.id), { facts, ...(ledgerKey === undefined ? {} : { ledgerKey }) })
     }
-    const withKey = { facts, ...(ledgerKey === undefined ? {} : { ledgerKey }) }
+    const withKey = { facts, ...(ledgerKey === undefined ? {} : { ledgerKey }),
+      ...(reportKey === undefined ? {} : { reportKey }) }
     if (result.state === 'deliver' && result.delivery !== undefined) return { ...withKey, delivery: result.delivery }
     return { ...withKey, state: result.state === 'deliver' ? 'skipped' : result.state, reason: result.reason }
   }
@@ -6836,7 +7114,7 @@ export class ControlPlane {
    * the PM. The message is queued by the node, which starts the PM's turn when it can.
    */
   private carryOutReportDelivery(ticket: Ticket, assignmentId: string, plan: ReportPlan | undefined,
-    ledgerKey?: Key<ReportCallRecord>): void {
+    ledgerKey?: Key<ReportCallRecord>, reportKey?: ReportPlan['reportKey']): void {
     const record: PmNotification = { ticketId: ticket.id, projectId: ticket.projectId ?? '', assignmentId,
       reportState: plan?.facts?.reportState ?? '', at: this.now(), state: 'pending' }
     this.pmNotificationsByTicket.set(ticket.id, record)
@@ -6844,7 +7122,7 @@ export class ControlPlane {
     if (plan.state === 'skipped') {
       record.state = 'skipped'
       if (plan.reason !== undefined) record.reason = plan.reason
-      this.markReportNotified(ledgerKey)
+      this.markReportNotified(ledgerKey, reportKey)
       return
     }
     if (plan.state === 'deferred') {
@@ -6855,7 +7133,7 @@ export class ControlPlane {
     if (plan.delivery === undefined) {
       record.state = 'skipped'
       record.reason = plan.reason ?? 'the PM already knows this report'
-      this.markReportNotified(ledgerKey)
+      this.markReportNotified(ledgerKey, reportKey)
       return
     }
     void this.deliverPlannedReport(plan).then(
@@ -6864,7 +7142,7 @@ export class ControlPlane {
         if (outcome.reason !== undefined) record.reason = outcome.reason
         // A delivery that settled settles the call: the PM will not learn this report from anywhere else, so a replay of
         // it asks nothing of the PM again. A delivery that failed does not: the report may be tried once more.
-        if (outcome.state === 'sent' || outcome.state === 'skipped') this.markReportNotified(ledgerKey)
+        if (outcome.state === 'sent' || outcome.state === 'skipped') this.markReportNotified(ledgerKey, reportKey)
       },
       (error: unknown) => {
         record.state = 'failed'
@@ -7919,6 +8197,10 @@ export class ControlPlane {
     const task = this.ticketOfAssignment(assignmentId)
     // The life the brief is read under: the Assignment the Worker is created for, as its Ticket counts it now.
     const epochBefore = task === undefined ? undefined : assignmentEpochOf(task, assignmentId)
+    // The generations of the work, as this control plane counts them right now. They travel with the create, so the node
+    // can prove — long after the fact, and from another process — which Assignment the work belongs to and which life of
+    // the Session produced it. They are numbers, never a credential.
+    const generations = this.generationsOfWork(sessionId, epochBefore)
     const generation = this.generationOf(sessionId)
     const scope: TurnScope = {
       deliveryId: `worker-create:${assignmentId}`,
@@ -7956,7 +8238,7 @@ export class ControlPlane {
         profile: this.workerProfileFor(assignmentId, ticketId),
         sessionToken: token, prompt: brief.message,
         ...(target.logicalWorkspaceKey === '' ? {} : { logicalWorkspaceKey: target.logicalWorkspaceKey }),
-        backendId: target.backendId })
+        backendId: target.backendId, generations })
       // The node took the create: the delivery of the block is confirmed on the path that carried it. A Worker that
       // reports as soon as it starts finds its block in the ledger either way — it was written before the create. A
       // control plane that is closing does not write: its file is about to be closed.
@@ -9389,6 +9671,9 @@ export class ControlPlane {
       },
       inspect: sessionId => this.tryInspect(sessionId),
       nodeOnline: () => this.nodes.get(this.options.nodeId)?.online !== false,
+      // The Sessions of a node that is offline are left alone: that node cannot confirm anything, and the nodes that are
+      // there are still reconciled.
+      sessionReachable: session => this.nodes.get(this.nodeOfRecord(session))?.online !== false,
       cleanup: (sessionId, reason) => this.cleanupOrphan(sessionId, reason),
       audit: finding => this.auditReconcile(finding),
     })
@@ -11054,6 +11339,10 @@ export class ControlPlane {
     const review = currentReview(ticket)
     const target = assignment === undefined ? undefined : this.bindings.target(assignment.id)
     const artifacts: readonly WorkerArtifact[] = assignment?.report?.artifacts ?? []
+    // The stop that is still open: the node that has to confirm it is named, so an operator sees which machine the
+    // confirmation is waiting for and does not read the Ticket as a stopped one.
+    const pending = ticket.stopPending
+    const pendingTarget = pending === undefined ? undefined : this.bindings.target(pending.assignmentId)
     return {
       id: ticket.id,
       title: ticket.title,
@@ -11072,6 +11361,8 @@ export class ControlPlane {
         at: review.at, ...(review.summary === undefined ? {} : { summary: review.summary }) } }),
       ...(ticket.attention === undefined ? {} : { attention: { question: ticket.attention.question } }),
       ...(ticket.manualStop === undefined ? {} : { manualStop: { scope: ticket.manualStop.scope, at: ticket.manualStop.at } }),
+      ...(pending === undefined ? {} : { stopPending: { at: pending.at, assignmentId: pending.assignmentId,
+        ...(pendingTarget === undefined ? {} : { nodeId: pendingTarget.nodeId, backendId: pendingTarget.backendId }) } }),
     }
   }
 
@@ -11663,6 +11954,12 @@ export class ControlPlane {
       // only carried out when the evidence says so, and the claim of a review keeps two visits from sending it twice.
       if (previous !== undefined && previous.online === false) this.revisitDenials()
     }
+    // A node that is there confirms the stops that were waiting for it. The wait is asked again on that node — and on
+    // no other one, because the work of a Ticket stays on the machine that holds its files. A control plane that was
+    // restarted never saw the node go away, so the wait is asked again on every sign of life rather than on a transition.
+    if (effective.online) {
+      void this.retryPendingStops(status.nodeId)
+    }
   }
 
   /**
@@ -11676,7 +11973,7 @@ export class ControlPlane {
    * request. It is neither recorded nor announced, so it never reaches the event history, the event stream or a
    * notification — a viewer of the control plane reads the state of a Project, never its code.
    */
-  private receive(event: NodeEvent, origin: 'node' | 'control' = 'node'): void {
+  private receive(event: NodeEvent, origin: 'node' | 'control' = 'node', originNodeId?: string): void {
     if (event.type === 'review.diff') {
       this.applyEvent(event)
       return
@@ -11684,6 +11981,10 @@ export class ControlPlane {
     // The answer to a question about one delivery is not a fact about the work: it belongs to the question, and the log
     // of the work keeps no trace of it.
     if (event.type === 'delivery.evidence') return
+    // A node's own status is a fact about **that** node: it may only be applied to the node it arrived on, and only when
+    // this control plane really has that node. The check runs before the recording, because a status is what tells the
+    // kernel that a machine is there — and what tells it that the stops waiting for that machine may go out again.
+    if (origin === 'node' && event.type === 'node.status' && !this.ownsNodeStatus(event, originNodeId)) return
     // The event belongs to the node that sent it: an event of another machine is not this Session's business. The check
     // runs before the recording, because a row the log holds is a row a digest may quote later on.
     if (origin === 'node' && !this.ownsEvent(event)) return
@@ -11699,6 +12000,20 @@ export class ControlPlane {
     } finally {
       this.notifyEvent(recorded)
     }
+  }
+
+  /**
+   * Whether one node status may be applied to a node of this control plane.
+   *
+   * The status must name the node it arrived on: the stream of that node is opened with that node's own connection
+   * credential, so a status that names another machine is not an authenticated fact about this one. It must also name a
+   * node this control plane really has — a status of a machine that is not configured here is not a fact about any of
+   * them, and it may not make one of them look like it is there.
+   */
+  private ownsNodeStatus(event: { nodeId: string; status: NodeStatus }, originNodeId?: string): boolean {
+    if (event.nodeId !== event.status.nodeId) return false
+    if (originNodeId !== undefined && event.nodeId !== originNodeId) return false
+    return this.dispatch.portFor(event.nodeId) !== undefined
   }
 
   /**

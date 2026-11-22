@@ -29,6 +29,7 @@ import { DshNodePort } from '../src/node/dsh-port.ts'
 import { describeArtifact } from '../src/node/workspace-resolver.ts'
 import { NODE_PROTOCOL_VERSION, type BackendCapabilities, type BackendKind } from '../src/shared/protocol.ts'
 import { startFetchNodeServer } from './fixtures/fetch-servers.ts'
+import { NodeLink } from './fixtures/node-link.ts'
 
 const API_TOKEN = 'multi-node-control-token'
 const NODE_A_TOKEN = 'node-a-connection-token'
@@ -46,6 +47,8 @@ let directory = ''
 let started: StartedControlPlane | undefined
 let serverA: Awaited<ReturnType<typeof startFetchNodeServer>> | undefined
 let serverB: Awaited<ReturnType<typeof startFetchNodeServer>> | undefined
+/** The nodes of the deployment, so their links are closed with the rest. */
+const deployments: Deployment[] = []
 
 /** One node of the deployment: its own root, its own data and its own fake backend. */
 interface Deployment {
@@ -60,6 +63,8 @@ interface Deployment {
   configuredBackendId: string
   adapter: FakeBackendAdapter
   port: DshNodePort
+  /** The link the control plane reaches the node through; the test may cut it. */
+  link: NodeLink
 }
 
 /**
@@ -91,17 +96,24 @@ async function startNode(options: {
   const server = await startFetchNodeServer({ node: port, token: options.token, host: '127.0.0.1' })
   if (options.nodeId === 'node-a') serverA = server
   else serverB = server
-  return {
+  // The control plane reaches the node through a link the test may cut: the node keeps its own address, and the outage
+  // looks from the other side exactly like a machine that lost its network.
+  const link = new NodeLink(server.port)
+  const address = await link.listen()
+  const deployment: Deployment = {
     nodeId: options.nodeId,
     displayName: options.displayName,
-    url: server.url,
+    url: address.url,
     token: options.token,
     root,
     backendId: options.backendId,
     configuredBackendId: options.configuredBackendId ?? options.backendId,
     adapter,
     port,
+    link,
   }
+  deployments.push(deployment)
+  return deployment
 }
 
 /**
@@ -174,9 +186,11 @@ interface TicketView {
     state: string
     nodeId?: string
     backendId?: string
-    report?: { state: string; summary: string; artifacts?: { nodeId: string; relativePath: string; sizeBytes: number
-      sha256: string; updatedAt: string }[] }
+    report?: { state: string; summary: string; at?: string; artifacts?: { nodeId: string; relativePath: string;
+      sizeBytes: number; sha256: string; updatedAt: string }[] }
   }
+  /** The stop that is still waiting for the node to confirm it, with the machine that has to confirm it. */
+  stopPending?: { at: string; assignmentId: string; nodeId?: string; backendId?: string }
 }
 
 /** The standalone Tickets, as the console reads them. */
@@ -221,6 +235,18 @@ async function nodeStates(): Promise<Record<string, { online?: boolean; backendI
   expect(response.status).toBe(200)
   const body = await response.json() as { nodes?: Record<string, { online?: boolean; backendId?: string }> }
   return body.nodes ?? {}
+}
+
+/**
+ * Wait until a node is really there.
+ *
+ * A node is online when the node itself said so: the control plane never calls a machine online because it answered a
+ * command. The secondaries therefore come up on their own rhythm, and a test that routes work to one waits for that.
+ */
+async function waitForNode(nodeId: string, timeoutMs = 30_000): Promise<void> {
+  await vi.waitFor(async () => {
+    expect((await nodeStates())[nodeId]?.online).toBe(true)
+  }, { timeout: timeoutMs })
 }
 
 /** The report a node's own tool makes, through the real tool API of the control plane. */
@@ -276,6 +302,7 @@ async function eventFramesUntil(match: (frame: Record<string, unknown>) => boole
 afterEach(async () => {
   await started?.close().catch(() => {})
   started = undefined
+  for (const deployment of deployments.splice(0)) await deployment.link.close().catch(() => {})
   await serverA?.close().catch(() => {})
   await serverB?.close().catch(() => {})
   serverA = undefined
@@ -290,6 +317,8 @@ describe('a control plane with two nodes', () => {
     const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
     const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
     await open([a, b])
+    // The second node comes up on its own: the control plane waits for the machine that is really there.
+    await waitForNode('node-b')
 
     // The two Tickets are dispatched at the same moment: neither may wait for the other.
     const [onA, onB] = await Promise.all([
@@ -315,13 +344,14 @@ describe('a control plane with two nodes', () => {
     // The Router stays on the primary node, whatever the work does.
     await vi.waitFor(() => expect(a.port.sessions.keyOf('router')).toBeDefined())
     expect(b.port.sessions.keyOf('router')).toBeUndefined()
-  })
+  }, 60_000)
 
   it('gives the second node its own workspace, and keeps the two apart', async () => {
     directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
     const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
     const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
     await open([a, b])
+    await waitForNode('node-b')
 
     const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
     await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
@@ -336,13 +366,14 @@ describe('a control plane with two nodes', () => {
     const sessionA = a.adapter.sessions.get(workerSessionOf(viewA))
     // The primary's Ticket lives under the control plane's own workspace root.
     expect(sessionA?.workspace).toBe(join(a.root, 'workspaces', onA.ticketId!))
-  })
+  }, 60_000)
 
   it('keeps the two runtime Sessions apart although they share their runtime id', async () => {
     directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
     const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
     const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
     await open([a, b])
+    await waitForNode('node-b')
 
     const onA = await send('创建一个独立工单，写入 A 的结果')
     const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
@@ -365,7 +396,7 @@ describe('a control plane with two nodes', () => {
     // Neither node knows the other's Ticket.
     expect(a.adapter.sessions.has(workerB)).toBe(false)
     expect(b.adapter.sessions.has(workerA)).toBe(false)
-  })
+  }, 60_000)
 
   it('never lets two Sessions of one backend share one runtime Session', async () => {
     directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
@@ -452,6 +483,7 @@ describe('a control plane with two nodes', () => {
     const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
     const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
     await open([a, b])
+    await waitForNode('node-b')
 
     const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
     await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
@@ -462,26 +494,28 @@ describe('a control plane with two nodes', () => {
     await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('prompt:'))).toBe(true))
     expect(b.adapter.calls.filter(call => call.startsWith('ensure:')).length).toBe(before)
     expect((await ticketOf(onB.ticketId!)).assignment?.nodeId).toBe('node-b')
-  })
+  }, 60_000)
 
   it('keeps the Ticket on its node after the control plane was restarted', async () => {
     directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
     const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
     const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
     await open([a, b])
+    await waitForNode('node-b')
 
     const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
     await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
 
     // The control plane goes away and comes back on the same file: the pin it wrote is durable.
     await restart([a, b])
+    await waitForNode('node-b')
     expect((await ticketOf(onB.ticketId!)).assignment?.nodeId).toBe('node-b')
 
     // And the work of that Ticket still goes to the node that holds its files.
     await send(`继续工单 ${onB.ticketId}`)
     await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('prompt:'))).toBe(true))
     expect((await ticketOf(onB.ticketId!)).assignment?.nodeId).toBe('node-b')
-  })
+  }, 60_000)
 
   it('refuses a node that runs another backend than the one it was configured with', async () => {
     directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
@@ -491,16 +525,19 @@ describe('a control plane with two nodes', () => {
       configuredBackendId: 'claude' })
     await open([a, b])
 
-    // The node says which backend it runs, and the control plane compares it with the one it configured.
+    // The node says which backend it runs, and the control plane compares it with the one it configured: the node is
+    // known, and it is refused — it never becomes a node the work may be sent to.
     await vi.waitFor(async () => {
-      expect((await nodeStates())['node-b']?.online).toBe(false)
-    })
+      const states = await nodeStates()
+      expect(states['node-b']).toBeDefined()
+      expect(states['node-b']?.online).toBe(false)
+    }, { timeout: 30_000 })
 
     const refused = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
     expect(refused.outcome).toBe('refused')
     expect(refused.reason).toBe('node_offline')
     expect(await tickets()).toHaveLength(0)
-  })
+  }, 60_000)
 
   it('refuses a command that names another backend', async () => {
     directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
@@ -526,6 +563,7 @@ describe('a control plane with two nodes', () => {
     const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude',
       capabilities: LIMITED })
     await open([a, b])
+    await waitForNode('node-b')
 
     const onA = await send('创建一个独立工单，写入 A 的结果')
     const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
@@ -541,13 +579,14 @@ describe('a control plane with two nodes', () => {
       expect(view.find(session => session.sessionId === workerA)?.interruptible).toBe(true)
       expect(view.find(session => session.sessionId === workerB)?.interruptible).toBe(false)
     })
-  })
+  }, 60_000)
 
   it('carries the files a Worker produced back as names and hashes', async () => {
     directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
     const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
     const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
     await open([a, b])
+    await waitForNode('node-b')
 
     const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
     const onA = await send('创建一个独立工单，写入 A 的结果')
@@ -588,13 +627,14 @@ describe('a control plane with two nodes', () => {
     expect((await ticketOf(onA.ticketId!)).assignment?.report?.artifacts).toEqual([{ nodeId: 'node-a',
       relativePath: 'out/result.txt', sizeBytes: describedA!.sizeBytes, sha256: describedA!.sha256,
       updatedAt: describedA!.updatedAt }])
-  })
+  }, 60_000)
 
   it('drops a file that does not belong to the Assignment', async () => {
     directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
     const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
     const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
     await open([a, b])
+    await waitForNode('node-b')
 
     const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
     await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
@@ -613,13 +653,14 @@ describe('a control plane with two nodes', () => {
     ])
     expect(reported.status).toBe(200)
     expect((await ticketOf(onB.ticketId!)).assignment?.report?.artifacts).toBeUndefined()
-  })
+  }, 60_000)
 
   it('carries the events of both nodes on its own stream, each with its own node and Session', async () => {
     directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
     const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
     const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
     await open([a, b])
+    await waitForNode('node-b')
 
     const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
     await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
@@ -631,5 +672,352 @@ describe('a control plane with two nodes', () => {
     const aboutWorker = frames.filter(frame => frame.sessionId === worker)
     expect(aboutWorker.length).toBeGreaterThan(0)
     expect(aboutWorker.every(frame => frame.nodeId === 'node-b')).toBe(true)
-  })
+  }, 60_000)
+})
+
+/**
+ * F-3: the link to a node breaks, and the work waits for the machine that holds its files.
+ *
+ * The tests hold to:
+ *
+ * - a node that lost its network is offline, and the other node keeps working;
+ * - a report that is replayed after a lost answer is applied exactly once, and another payload under the same key is
+ *   refused;
+ * - the narrow exchange gives a fresh Session token to the node that owns the work, and to nobody else;
+ * - a stop that waits for a node that is away survives a restart of the control plane, blocks every resume, and closes
+ *   itself when the node comes back;
+ * - the reconciliation touches the nodes that are there and leaves the one that is away alone.
+ */
+describe('a control plane whose link to a node broke', () => {
+  /** The report a node's own tool makes, with the identity of the call that made it. */
+  function reportWithKey(ticketId: string, token: string, callKey: string, summary: string): Promise<Response> {
+    return fetch(`${started!.address.url}/v1/tools/worker/report`, { method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ ticketId, report: { state: 'progress', summary }, callKey }) })
+  }
+
+  /** The narrow exchange a node asks for when its Session token ran out. */
+  function exchange(nodeToken: string, body: Record<string, unknown>): Promise<Response> {
+    return fetch(`${started!.address.url}/v1/nodes/token/exchange`, { method: 'POST',
+      headers: { authorization: `Bearer ${nodeToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body) })
+  }
+
+  /** The question a node asks when it cannot tell whether a report it sent was ever applied. */
+  function confirm(nodeToken: string, body: Record<string, unknown>): Promise<Response> {
+    return fetch(`${started!.address.url}/v1/nodes/reports/confirm`, { method: 'POST',
+      headers: { authorization: `Bearer ${nodeToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body) })
+  }
+
+  it('says the node that lost its network is offline, and keeps the other node working', async () => {
+    directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
+    const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
+    const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
+    await open([a, b])
+
+    // The link to the second node breaks.
+    b.link.cutLink()
+
+    // The control plane says the node is offline: it stopped answering.
+    await vi.waitFor(async () => {
+      expect((await nodeStates())['node-b']?.online).toBe(false)
+    }, { timeout: 30_000 })
+
+    // The first node keeps working: a Ticket that names no device still runs on the primary.
+    const onA = await send('创建一个独立工单，写入 A 的结果')
+    await vi.waitFor(() => expect(a.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
+    expect((await ticketOf(onA.ticketId!)).assignment?.nodeId).toBe('node-a')
+  }, 60_000)
+
+  it('applies a report that is replayed after a lost answer exactly once', async () => {
+    directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
+    const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
+    const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
+    await open([a, b])
+    await waitForNode('node-b')
+
+    const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
+    await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
+    const view = await ticketOf(onB.ticketId!)
+    const token = b.adapter.tokens.get(workerSessionOf(view))!
+
+    // The report goes out and is carried out.
+    expect((await reportWithKey(onB.ticketId!, token, 'call-1', '第一次报告')).status).toBe(200)
+    const first = await ticketOf(onB.ticketId!)
+    expect(first.assignment?.report?.summary).toBe('第一次报告')
+
+    // The answer is lost, so the node sends the very same call again. It is one fact: the report is not written twice.
+    expect((await reportWithKey(onB.ticketId!, token, 'call-1', '第一次报告')).status).toBe(200)
+    const replayed = await ticketOf(onB.ticketId!)
+    expect(replayed.assignment?.id).toBe(first.assignment?.id)
+    expect(replayed.assignment?.report?.at).toBe(first.assignment?.report?.at)
+
+    // The same key with another payload is a conflict, and a conflict is refused rather than written over the first one.
+    const conflict = await reportWithKey(onB.ticketId!, token, 'call-1', '另一份报告')
+    expect(conflict.status).toBe(400)
+    expect((await ticketOf(onB.ticketId!)).assignment?.report?.summary).toBe('第一次报告')
+  }, 60_000)
+
+  it('exchanges a fresh Session token for the node that owns the work, and for nobody else', async () => {
+    directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
+    const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
+    const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
+    await open([a, b])
+    await waitForNode('node-b')
+
+    const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
+    await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
+    const view = await ticketOf(onB.ticketId!)
+    const assignmentId = view.assignment!.id
+    // All three generations are named: the Assignment, the life of the Session and the credential it holds. A `0` is a
+    // generation of its own.
+    const request = { nodeId: 'node-b', backendId: 'claude', ticketId: onB.ticketId, assignmentId,
+      controlSessionId: `worker-${assignmentId}`, assignmentEpoch: 1, sessionLifecycleEpoch: 0, toolTokenVersion: 0 }
+
+    // The node that owns the work gets a fresh Worker token.
+    const granted = await exchange(NODE_B_TOKEN, request)
+    expect(granted.status).toBe(200)
+    const answer = await granted.json() as { token?: string; expiresAt?: string }
+    expect(typeof answer.token).toBe('string')
+    expect(typeof answer.expiresAt).toBe('string')
+
+    // Another node's credential may not speak for this one.
+    const other = await exchange(NODE_A_TOKEN, request)
+    expect(other.status).toBe(403)
+    expect((await other.json() as { code?: string }).code).toBe('PERMISSION_REVOKED')
+
+    // The operator's console token is not a node credential at all.
+    const operator = await exchange(API_TOKEN, request)
+    expect(operator.status).toBe(401)
+
+    // The backend has to be the one the node really runs.
+    const wrongBackend = await exchange(NODE_B_TOKEN, { ...request, backendId: 'dsh' })
+    expect(wrongBackend.status).toBe(403)
+    expect((await wrongBackend.json() as { code?: string }).code).toBe('PERMISSION_REVOKED')
+
+    // A generation the Assignment is not in any more is stale, and a stale generation never opens the door.
+    const stale = await exchange(NODE_B_TOKEN, { ...request, assignmentEpoch: 7 })
+    expect(stale.status).toBe(409)
+    expect((await stale.json() as { code?: string }).code).toBe('STALE_GENERATION')
+
+    // A request that leaves a generation out says nothing about the life it is about: it is refused as the malformed
+    // thing it is, and it never opens the door.
+    for (const missing of ['assignmentEpoch', 'sessionLifecycleEpoch', 'toolTokenVersion']) {
+      const incomplete: Record<string, unknown> = { ...request }
+      incomplete[missing] = undefined
+      const refused = await exchange(NODE_B_TOKEN, incomplete)
+      expect(refused.status).toBe(400)
+    }
+
+    // A Session that was revoked has no authority left, not even for the node that owns it: the revocation ends the
+    // Assignment as well, and the answer says that the authority is gone rather than that the work is stale.
+    await post(`/v1/console/sessions/${request.controlSessionId}/revoke`, { reason: 'the work is over' })
+    const revoked = await exchange(NODE_B_TOKEN, request)
+    expect(revoked.status).toBe(403)
+    expect((await revoked.json() as { code?: string }).code).toBe('PERMISSION_REVOKED')
+  }, 60_000)
+
+  it('carries the real generations of the work to the node that runs it', async () => {
+    directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
+    const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
+    const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
+    await open([a, b])
+    await waitForNode('node-b')
+
+    const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
+    await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
+    const view = await ticketOf(onB.ticketId!)
+    const worker = workerSessionOf(view)
+
+    // The node was told which Assignment the work belongs to, which life of the Session produced it and which credential
+    // it carried. The numbers are the control plane's own, not the node's guess.
+    const ensured = b.adapter.ensures.get(worker)
+    expect(ensured?.generations).toEqual({ assignmentEpoch: 1, sessionLifecycleEpoch: 0, toolTokenVersion: 0 })
+    // And they are numbers: no credential travels with them.
+    expect(Object.values(ensured?.generations ?? {}).every(value => typeof value === 'number')).toBe(true)
+  }, 60_000)
+
+  it('refuses an exchange that names a generation the work is not in', async () => {
+    directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
+    const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
+    const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
+    await open([a, b])
+    await waitForNode('node-b')
+
+    const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
+    await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
+    const view = await ticketOf(onB.ticketId!)
+    const assignmentId = view.assignment!.id
+    // The node names all three generations: every number it names is checked exactly, and a `0` is a generation of its own.
+    const request = { nodeId: 'node-b', backendId: 'claude', ticketId: onB.ticketId, assignmentId,
+      controlSessionId: `worker-${assignmentId}`, assignmentEpoch: 1, sessionLifecycleEpoch: 0, toolTokenVersion: 0 }
+
+    // The generations the work really is in open the door.
+    const granted = await exchange(NODE_B_TOKEN, request)
+    expect(granted.status).toBe(200)
+
+    // A `0` is a generation of its own: the Assignment is in generation `1`, so naming `0` is a stale claim.
+    const zero = await exchange(NODE_B_TOKEN, { ...request, assignmentEpoch: 0 })
+    expect(zero.status).toBe(409)
+    expect((await zero.json() as { code?: string }).code).toBe('STALE_GENERATION')
+
+    // So is a generation the work was never in.
+    const ahead = await exchange(NODE_B_TOKEN, { ...request, assignmentEpoch: 7 })
+    expect(ahead.status).toBe(409)
+    expect((await ahead.json() as { code?: string }).code).toBe('STALE_GENERATION')
+
+    // And so is a life of the Session that never was: the credential the node kept from that life is refused with it.
+    const otherLife = await exchange(NODE_B_TOKEN, { ...request, sessionLifecycleEpoch: 3 })
+    expect(otherLife.status).toBe(409)
+    expect((await otherLife.json() as { code?: string }).code).toBe('STALE_GENERATION')
+
+    // A credential the Session never held is refused as well: an older one is not, because a token that was rotated
+    // while the node was away does not make the work stale.
+    const aheadCredential = await exchange(NODE_B_TOKEN, { ...request, toolTokenVersion: 9 })
+    expect(aheadCredential.status).toBe(409)
+    expect((await aheadCredential.json() as { code?: string }).code).toBe('STALE_GENERATION')
+    const olderCredential = await exchange(NODE_B_TOKEN, { ...request, toolTokenVersion: 0 })
+    expect(olderCredential.status).toBe(200)
+  }, 60_000)
+
+  it('says whether a report call was already applied, and for nobody else', async () => {
+    directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
+    const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
+    const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
+    await open([a, b])
+    await waitForNode('node-b')
+
+    const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
+    await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
+    const view = await ticketOf(onB.ticketId!)
+    const assignmentId = view.assignment!.id
+    const token = b.adapter.tokens.get(`worker-${assignmentId}`)!
+    const body = { ticketId: onB.ticketId, report: { state: 'progress', summary: '写好了' }, callKey: 'call-1' }
+
+    // A call the control plane never saw is not a fact it holds.
+    const unknown = await confirm(NODE_B_TOKEN, { nodeId: 'node-b', backendId: 'claude', ticketId: onB.ticketId,
+      assignmentId, callKey: 'call-1', body })
+    expect(unknown.status).toBe(200)
+    expect((await unknown.json() as { accepted?: boolean }).accepted).toBe(false)
+
+    // The report goes out and is carried out.
+    expect((await reportWithKey(onB.ticketId!, token, 'call-1', '写好了')).status).toBe(200)
+
+    // Now the very same call is a fact the control plane holds.
+    const known = await confirm(NODE_B_TOKEN, { nodeId: 'node-b', backendId: 'claude', ticketId: onB.ticketId,
+      assignmentId, callKey: 'call-1', body })
+    expect(known.status).toBe(200)
+    expect((await known.json() as { accepted?: boolean }).accepted).toBe(true)
+
+    // The same call with another payload is a conflict, and it is not carried over the one that was recorded.
+    const conflict = await confirm(NODE_B_TOKEN, { nodeId: 'node-b', backendId: 'claude', ticketId: onB.ticketId,
+      assignmentId, callKey: 'call-1', body: { ...body, report: { state: 'progress', summary: '另一份' } } })
+    expect(conflict.status).toBe(409)
+    expect((await conflict.json() as { code?: string }).code).toBe('PAYLOAD_CONFLICT')
+
+    // Another node's credential may not ask about this one's report.
+    const other = await confirm(NODE_A_TOKEN, { nodeId: 'node-b', backendId: 'claude', ticketId: onB.ticketId,
+      assignmentId, callKey: 'call-1', body })
+    expect(other.status).toBe(403)
+
+    // And the operator's console token is not a node credential at all.
+    const operator = await confirm(API_TOKEN, { nodeId: 'node-b', backendId: 'claude', ticketId: onB.ticketId,
+      assignmentId, callKey: 'call-1', body })
+    expect(operator.status).toBe(401)
+  }, 60_000)
+
+  it('keeps a stop that waits for the node that is away, and closes it when the node comes back', async () => {
+    directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
+    const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
+    const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
+    await open([a, b])
+    await waitForNode('node-b')
+
+    const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
+    await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
+    const view = await ticketOf(onB.ticketId!)
+    const assignmentId = view.assignment!.id
+
+    // The link to the second node breaks, and the person stops that Worker anyway.
+    b.link.cutLink()
+    await vi.waitFor(async () => {
+      expect((await nodeStates())['node-b']?.online).toBe(false)
+    }, { timeout: 30_000 })
+    const stopped = await post(`/v1/console/assignments/${assignmentId}/stop`, { reason: 'the work is over' })
+    expect(stopped.status).toBe(200)
+    const stopAnswer = await stopped.json() as { stopped: boolean; error?: string }
+    // The node did not confirm it: the stop is open, and nothing may start over that Worker.
+    expect(stopAnswer.stopped).toBe(false)
+
+    const pending = started!.control.store.tickets.get(onB.ticketId!)?.stopPending
+    expect(pending?.assignmentId).toBe(assignmentId)
+
+    // The console says that the stop is still open, and names the machine the confirmation is waiting for: the Worker may
+    // still be running, and a person must not read this Ticket as a stopped one.
+    const openView = await ticketOf(onB.ticketId!)
+    expect(openView.stopPending?.assignmentId).toBe(assignmentId)
+    expect(openView.stopPending?.nodeId).toBe('node-b')
+
+    // A resume is refused: the Worker may still run.
+    const resumed = await post(`/v1/console/tickets/${onB.ticketId}/resume`, { reason: 'let it run again' })
+    expect(resumed.status).not.toBe(200)
+
+    // The control plane restarts: the open stop is durable, and the Ticket is still on the same machine.
+    await restart([a, b])
+    const afterRestart = started!.control.store.tickets.get(onB.ticketId!)
+    expect(afterRestart?.stopPending?.assignmentId).toBe(assignmentId)
+    expect(afterRestart?.assignments).toHaveLength(1)
+    expect(afterRestart?.assignments.at(-1)?.id).toBe(assignmentId)
+
+    // The node comes back. The stop is asked again on that node, and the node confirms it.
+    b.link.restore()
+    await vi.waitFor(() => {
+      expect(started!.control.store.tickets.get(onB.ticketId!)?.stopPending).toBeUndefined()
+    }, { timeout: 30_000 })
+    // The stop really went out on the machine that holds the work — once, and only there.
+    expect(b.adapter.calls.filter(call => call === `cancel:worker-${assignmentId}`)).toHaveLength(1)
+    // The other node was never touched: the work of a Ticket stays on the machine that holds its files.
+    expect(a.adapter.calls).not.toContain(`cancel:worker-${assignmentId}`)
+    // And the console's own view closes with the confirmation: there is no open stop left to show.
+    expect((await ticketOf(onB.ticketId!)).stopPending).toBeUndefined()
+  }, 90_000)
+
+  it('reconciles the nodes that are there and leaves the one that is away alone', async () => {
+    directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
+    const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
+    const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
+    await open([a, b])
+    await waitForNode('node-b')
+
+    const onA = await send('创建一个独立工单，写入 A 的结果')
+    const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
+    await vi.waitFor(() => {
+      expect(a.adapter.calls.some(call => call.startsWith('ensure:worker-'))).toBe(true)
+      expect(b.adapter.calls.some(call => call.startsWith('ensure:worker-'))).toBe(true)
+    })
+    const workerOnA = workerSessionOf(await ticketOf(onA.ticketId!))
+    const workerOnB = workerSessionOf(await ticketOf(onB.ticketId!))
+    // The reconciliation asks the node about every Session it holds: the first node is asked, the second one is not.
+    const askedOnA = vi.spyOn(a.adapter, 'inspectSession')
+    const askedOnB = vi.spyOn(b.adapter, 'inspectSession')
+
+    b.link.cutLink()
+    await vi.waitFor(async () => {
+      expect((await nodeStates())['node-b']?.online).toBe(false)
+    }, { timeout: 30_000 })
+
+    const response = await post('/v1/console/reconcile/run', {})
+    expect(response.status).toBe(200)
+    const body = await response.json() as { result: { nodeOnline: boolean; checked: number;
+      findings: { sessionId: string }[] } }
+    const result = body.result
+    // The run happened, and it looked at the Sessions of the node that is there.
+    expect(result.nodeOnline).toBe(true)
+    expect(result.checked).toBeGreaterThan(0)
+    expect(askedOnA.mock.calls.some(call => call[0] === workerOnA)).toBe(true)
+    // It says nothing about the Sessions of the node that is away: that node was not asked at all.
+    expect(result.findings.some(finding => finding.sessionId === workerOnB)).toBe(false)
+    expect(askedOnB).not.toHaveBeenCalled()
+  }, 60_000)
 })
