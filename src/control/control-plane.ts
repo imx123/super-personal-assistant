@@ -28,11 +28,14 @@ import { redact } from '../infra/redact.ts'
 import { dataFence } from '../infra/text.ts'
 import { NODE_CAPABILITY_DELIVERY_EVIDENCE, NODE_CAPABILITY_TURN_INTERRUPT, NODE_ERROR_UNSUPPORTED_CAPABILITY, NODE_PROTOCOL_VERSION, NodeRefusalError, NodeUnconfirmedError, PROJECT_GATE_CONDITIONS,
   GUARD_DENIAL_REASON_CODES, NODE_EXCHANGE_PAYLOAD_CONFLICT, NODE_EXCHANGE_PERMISSION_REVOKED, NODE_EXCHANGE_TARGET_NOT_FOUND,
+  NODE_EXCHANGE_STALE_GENERATION,
+  isWorkerTerminalStatus,
   type ArtifactRef, type BackendKind, type DeliveryEvidence, type GuardDenialReasonCode, type ProjectGateCondition } from '../shared/protocol.ts'
 import type { ConsoleRuntimeSettings, NodeCommand, NodeEvent, NodePort, NodeRegistration, NodeReportConfirmRequest, NodeStatus,
   OperatorStop, ReviewDiffResult, RoleProfile, RouterModel,
   RouterOptions, RouterTextAttachment,
-  SessionInspection, SessionRecord, SessionStatus, GuardDenialFacts, ToolFact, WorkerGenerations } from '../shared/protocol.ts'
+  SessionInspection, SessionRecord, SessionStatus, GuardDenialFacts, ToolFact, WorkerGenerations,
+  WorkerTerminalReceiptRequest, WorkerTerminalStatus } from '../shared/protocol.ts'
 import { issueSessionToken, verifySessionToken, type SessionTokenClaims } from '../shared/session-token.ts'
 import { workspaceDirectory } from '../shared/workspace-path.ts'
 import { AuditRecorder, type AuditActor } from './console-audit.ts'
@@ -54,6 +57,7 @@ import { NodeBindings, type AssignmentTarget } from './node-bindings.ts'
 import { KNOWN_NODE_BACKENDS } from './node-registry.ts'
 import { SingleNodeDispatch, type NodeDispatch } from './node-dispatch.ts'
 import { InboundReportDedup } from './inbound-report-dedup.ts'
+import { InboundWorkerReceipts, workerTerminalReceiptHash } from './inbound-worker-receipts.ts'
 import { PendingNodeStops } from './pending-stops.ts'
 import { decideNodeTokenExchange, type NodeTokenExchangeRequest } from './node-token-exchange.ts'
 import { SingleNodeResolver, assignmentEpochOf } from './node-resolver.ts'
@@ -349,6 +353,23 @@ const SESSION_TERMINAL: ReadonlySet<SessionStatus> = new Set(['stopped', 'archiv
 
 function isNodeConfirmed(status: SessionStatus): boolean {
   return NODE_CONFIRMED.has(status)
+}
+
+/**
+ * Whether a terminal fact may still move the Session's own state.
+ *
+ * The state moves forward only. A Session that is not terminal yet takes the fact — it is the end of a Session that was
+ * still running. A Session that was stopped may be archived: the archive is a later and more final end of the same
+ * Session. A Session that ended in another way — a failure, or an archive — keeps the end it has.
+ *
+ * **The clock never decides this.** The node's clock and the control plane's own are two clocks, and the difference
+ * between them is not a fact about the work: a receipt that is older than the record is not skipped for that reason alone,
+ * and a receipt that is newer never drags the Session back from the end it already has.
+ */
+function terminalFactAdvances(current: SessionStatus, next: WorkerTerminalStatus): boolean {
+  if (!isWorkerTerminalStatus(current)) return true
+  if (current === 'stopped') return next === 'archived'
+  return false
 }
 
 /** The message of a caught value, for reporting a failure the node or the transport raised. */
@@ -2043,6 +2064,13 @@ export class ControlPlane {
   private readonly bindings: NodeBindings
   /** The ledger of the reports that arrived from a node; it makes a replayed report one fact. */
   private readonly dedup: InboundReportDedup
+  /**
+   * The ledger of the terminal receipts that arrived from a node.
+   *
+   * It makes a replayed receipt one fact, and it tells the live stream and the durable channel apart: whichever carried the
+   * fact first applied it, and the other one recognises it.
+   */
+  private readonly receipts: InboundWorkerReceipts
   /** The stops that wait for a node to confirm them. */
   private readonly pendingStops: PendingNodeStops
   /**
@@ -2337,6 +2365,9 @@ export class ControlPlane {
       // The ledger of the reports that arrived from a node. It lives in the control plane's own file, so a report that
       // was written always has its entry and an entry that exists always names a report that exists.
       this.dedup = new InboundReportDedup(this.store, { now: () => this.now() })
+      // The ledger of the terminal receipts that arrived from a node. It is a ledger of its own: a receipt says that the
+      // work is over, a report says what the work produced, and the two are never read as one fact.
+      this.receipts = new InboundWorkerReceipts(this.store, { now: () => this.now() })
       // The stops that wait for a node to confirm them. A stop asked for while its node was away is not lost: it is
       // asked again as soon as that node answers, and it is never carried to another one.
       this.pendingStops = new PendingNodeStops(this.store, { now: () => this.now() })
@@ -5986,6 +6017,233 @@ export class ControlPlane {
   }
 
   /**
+   * Apply the durable receipt of one terminal fact about a Worker.
+   *
+   * A node that really ended a Worker says so on its live stream, and — when the machine went away before the control plane
+   * could hear it — again on a receipt it wrote down first. This is the door that receipt comes through, and the live stream
+   * comes through it as well: a terminal fact that carries its receipt is applied here, by the same rule, whichever channel
+   * carried it.
+   *
+   * **The node proves which node it is, and nothing else does.** The receipt is authenticated by the node's own connection
+   * credential — or by the stream it arrived on — and the body may only agree with it, and every other name in the body is
+   * checked against this control plane's own records: the Ticket, the Assignment, the machine and the backend the Assignment
+   * was pinned to, the Session and the life of that work. A receipt of another machine, another backend or another life is
+   * refused and never applied.
+   *
+   * **The Assignment may be over.** A terminal receipt arrives *because* the Worker's Assignment ended, so the receipt is
+   * not refused for that: what it has to match is the binding that was written down and the life the work was dispatched
+   * under, and both are still checked.
+   *
+   * **It applies one fact and nothing else.** The Session's own record carries the terminal status, the console history
+   * shows the fact once, and the stop the operator asked for is confirmed — but only the stop that is still the active one,
+   * which the lifecycle check above is what proves. No model is run, no Ticket fact is rewritten and no stop is invented.
+   *
+   * **The life of the work decides, never the clock.** A receipt of an older life is refused above, and a Session whose
+   * end is already a fact keeps the end it has: the state moves forward only. The node's clock and the control plane's own
+   * are two clocks, and the difference between them is not a fact about the work — so a receipt that is older than the
+   * record is not skipped for that reason alone, and a receipt that is newer never drags the Session back.
+   */
+  applyWorkerTerminalReceipt(authenticatedNodeId: string, receipt: WorkerTerminalReceiptRequest):
+    { ok: true; accepted: boolean; applied: boolean }
+    | { ok: false; status: number; code: string; reason: string } {
+    // The credential names the node; the body may only agree with it.
+    if (receipt.nodeId !== authenticatedNodeId) {
+      return { ok: false, status: 403, code: NODE_EXCHANGE_PERMISSION_REVOKED,
+        reason: `This credential belongs to the node ${authenticatedNodeId}, not to the node ${receipt.nodeId}` }
+    }
+    // Only a terminal fact is a receipt: an ordinary status is a moment in the life of a Session.
+    if (!isWorkerTerminalStatus(receipt.status)) {
+      return { ok: false, status: 400, code: 'NOT_TERMINAL',
+        reason: `The status ${receipt.status} does not end a Session; only stopped, archived and failed do` }
+    }
+    if (receipt.receiptId === '' || receipt.receiptId.length > 128) {
+      return { ok: false, status: 400, code: 'NOT_TERMINAL', reason: 'The receipt names no identity' }
+    }
+    const ticket = this.store.tickets.get(receipt.ticketId)
+    if (ticket === undefined) {
+      return { ok: false, status: 404, code: NODE_EXCHANGE_TARGET_NOT_FOUND,
+        reason: `There is no Ticket ${receipt.ticketId}` }
+    }
+    const owned = this.ticketOfAssignment(receipt.assignmentId)
+    if (owned === undefined || owned.id !== receipt.ticketId) {
+      return { ok: false, status: 404, code: NODE_EXCHANGE_TARGET_NOT_FOUND,
+        reason: `The Assignment ${receipt.assignmentId} does not belong to the Ticket ${receipt.ticketId}` }
+    }
+    // The machine and the backend must be the ones the Assignment was pinned to: a Ticket is never carried to another
+    // machine, so a receipt of another node is not a fact about this work.
+    const target = this.bindings.target(receipt.assignmentId)
+    if (target === undefined) {
+      return { ok: false, status: 404, code: NODE_EXCHANGE_TARGET_NOT_FOUND,
+        reason: `The Assignment ${receipt.assignmentId} runs on no known node` }
+    }
+    if (target.nodeId !== receipt.nodeId || target.backendId !== receipt.backendId) {
+      return { ok: false, status: 403, code: NODE_EXCHANGE_PERMISSION_REVOKED,
+        reason: `The Assignment ${receipt.assignmentId} runs on the node ${target.nodeId} and the backend ${target.backendId}` }
+    }
+    // The Session must be the Worker of that Assignment, on that node.
+    const record = this.sessions.get(receipt.controlSessionId)
+    if (record === undefined) {
+      return { ok: false, status: 404, code: NODE_EXCHANGE_TARGET_NOT_FOUND,
+        reason: `There is no Session ${receipt.controlSessionId}` }
+    }
+    if (record.role !== 'worker') {
+      return { ok: false, status: 403, code: NODE_EXCHANGE_PERMISSION_REVOKED,
+        reason: `The Session ${receipt.controlSessionId} is not a Worker` }
+    }
+    if (record.assignmentId !== receipt.assignmentId) {
+      return { ok: false, status: 403, code: NODE_EXCHANGE_PERMISSION_REVOKED,
+        reason: `The Session ${receipt.controlSessionId} does not run the Assignment ${receipt.assignmentId}` }
+    }
+    if (record.nodeId !== '' && record.nodeId !== receipt.nodeId) {
+      return { ok: false, status: 403, code: NODE_EXCHANGE_PERMISSION_REVOKED,
+        reason: `The Session ${receipt.controlSessionId} runs on the node ${record.nodeId}, not on the node ${receipt.nodeId}` }
+    }
+    // The life of the work: the Assignment's own generation and the Session's lifecycle. Both are held to exactly — a `0`
+    // is a generation of its own — and a receipt of an older life is refused rather than applied to the life that replaced it.
+    const epoch = assignmentEpochOf(ticket, receipt.assignmentId)
+    if (receipt.assignmentEpoch !== epoch) {
+      return { ok: false, status: 409, code: NODE_EXCHANGE_STALE_GENERATION,
+        reason: `The Assignment ${receipt.assignmentId} is in generation ${epoch}, not in generation ${receipt.assignmentEpoch}` }
+    }
+    const lifecycle = this.sessionLifecycleEpoch(receipt.controlSessionId)
+    if (receipt.sessionLifecycleEpoch !== lifecycle) {
+      return { ok: false, status: 409, code: NODE_EXCHANGE_STALE_GENERATION,
+        reason: `The Session ${receipt.controlSessionId} is in lifecycle ${lifecycle}, `
+          + `not in lifecycle ${receipt.sessionLifecycleEpoch}` }
+    }
+    // The identity of the receipt decides what this delivery is: the very same receipt again is a replay, and the same
+    // identity with another body is a conflict that is refused rather than written over the first one.
+    const claim = this.receipts.claim(receipt.ticketId, receipt.assignmentId, receipt.receiptId,
+      workerTerminalReceiptHash(receipt), receipt.nodeId, receipt.backendId, receipt.status)
+    if (!claim.ok) {
+      return { ok: false, status: 409, code: NODE_EXCHANGE_PAYLOAD_CONFLICT, reason: claim.reason }
+    }
+    if (claim.replay && claim.prior.applied) {
+      // The very same fact is already there: the live stream or an earlier delivery applied it, and this one changes
+      // nothing. The receipt is accepted — it is a receipt the control plane holds.
+      return { ok: true, accepted: true, applied: false }
+    }
+    // The Session's own record decides whether the fact is new. A record that already carries the very same terminal status
+    // was written by the live stream or by an earlier delivery, and a record whose end is already a fact in another way
+    // keeps it: the state moves forward only, and the clock never decides that.
+    if (record.status === receipt.status) {
+      this.receipts.markApplied(receipt.ticketId, receipt.assignmentId, receipt.receiptId)
+      return { ok: true, accepted: true, applied: false }
+    }
+    if (!terminalFactAdvances(record.status, receipt.status)) {
+      // The end of the Session is already a fact and this one would make it less final: it is kept as evidence of what the
+      // node said, and the state stays as it is.
+      this.audit.record({ actor: 'system', kind: 'session', action: 'terminal-receipt-stale', targetKind: 'session',
+        targetId: record.sessionId, outcome: 'skipped', detail: receipt.status })
+      this.receipts.markApplied(receipt.ticketId, receipt.assignmentId, receipt.receiptId)
+      return { ok: true, accepted: true, applied: false }
+    }
+    // The fact is new: the console history shows it once, and the Session's own record carries it.
+    const event: NodeEvent = {
+      protocolVersion: NODE_PROTOCOL_VERSION,
+      nodeId: receipt.nodeId,
+      sessionId: receipt.controlSessionId,
+      projectId: this.effectiveProjectOf(record),
+      role: 'worker',
+      seq: receipt.eventId,
+      at: receipt.at,
+      type: 'session.status',
+      status: receipt.status,
+      receiptId: receipt.receiptId,
+      receipt,
+      assignmentId: receipt.assignmentId,
+    }
+    const recorded = this.record(event, 'node')
+    this.events.push(recorded)
+    // The durable log keeps the history; this array is the recent window, and it stays bounded.
+    if (this.events.length > EVENT_MEMORY_LIMIT) this.events.splice(0, this.events.length - EVENT_MEMORY_LIMIT)
+    try {
+      this.applyTerminalFact(record, receipt)
+    } finally {
+      this.notifyEvent(recorded)
+    }
+    this.receipts.markApplied(receipt.ticketId, receipt.assignmentId, receipt.receiptId)
+    return { ok: true, accepted: true, applied: true }
+  }
+
+  /**
+   * Carry one terminal fact into the Session's own record.
+   *
+   * It is the same consequence the live stream has when it carries the very same status, and nothing more: the Session's
+   * status, the moment it ended, and the confirmation of a stop the operator asked for. The confirmation is written only
+   * for a stop that is still open, and the receipt's lifecycle check is what proves that it is the active one.
+   */
+  private applyTerminalFact(record: SessionRecord, receipt: WorkerTerminalReceiptRequest): void {
+    record.status = receipt.status
+    record.updatedAt = receipt.at
+    if (receipt.status === 'archived') record.archivedAt ??= receipt.at
+    // The node confirmed the Session is gone: it must not be brought back by a message or a re-ensure.
+    if (receipt.status === 'stopped' || receipt.status === 'archived') this.stoppingSessions.delete(record.sessionId)
+    // A node that reports the Session as gone confirms an operator's stop.
+    if (receipt.status === 'stopped' || receipt.status === 'archived') this.confirmOperatorStop(record, receipt.at)
+    this.persist(record)
+    this.notifyStatusWaiters(record.sessionId)
+  }
+
+  /**
+   * Whether one terminal fact was already applied by the durable channel.
+   *
+   * The live stream and the durable receipt are two ways of carrying the very same fact, and the node names the receipt on
+   * the event it publishes. When the durable channel got there first, the live stream must not apply the fact a second time:
+   * the console history shows it once and the Session's record is written once.
+   */
+  private receiptAlreadyApplied(event: Extract<NodeEvent, { type: 'session.status' }>): boolean {
+    if (event.receiptId === undefined || event.receiptId === '') return false
+    if (!isWorkerTerminalStatus(event.status)) return false
+    const record = this.sessions.get(event.sessionId)
+    if (record === undefined || record.role !== 'worker' || record.assignmentId === undefined) return false
+    const ticket = this.ticketOfAssignment(record.assignmentId)
+    if (ticket === undefined) return false
+    try {
+      const prior = this.receipts.lookup(ticket.id, record.assignmentId, event.receiptId)
+      return prior !== undefined && prior.applied
+    } catch {
+      // A ledger that cannot be read is not a reason to drop the fact the node reported: the event is applied as it
+      // always was, and the durable copy of it recognises the identity afterwards.
+      return false
+    }
+  }
+
+  /**
+   * Take one terminal fact that carries its receipt through the very same door the durable channel comes through.
+   *
+   * The live stream and the durable channel are two ways of carrying one fact, so one rule applies to both: the node, the
+   * backend, the Assignment and the life of the work are checked the same way, the payload is compared the same way, and
+   * the Session's own state moves forward the same way. Whichever channel carries the fact first applies it, and the
+   * other one recognises the identity it already holds and changes nothing.
+   *
+   * **The envelope of the event and the receipt must be the very same fact.** The node that carried the event, the Session
+   * it is about, the status that ended it and the identity of the receipt all have to agree, and the stream that carried
+   * the event has to be the node's own: a receipt of another machine is not a fact about this one, and a fact whose parts
+   * do not agree is not the fact the receipt says it is.
+   */
+  private receiveTerminalReceipt(event: Extract<NodeEvent, { type: 'session.status' }>, originNodeId?: string): void {
+    const receipt = event.receipt
+    if (receipt === undefined) return
+    const source = originNodeId ?? event.nodeId
+    if (receipt.nodeId !== event.nodeId || receipt.controlSessionId !== event.sessionId
+      || receipt.status !== event.status
+      || (event.receiptId !== undefined && event.receiptId !== receipt.receiptId)) {
+      process.stderr.write('superagent control-plane refused a terminal receipt that does not agree with its event\n')
+      return
+    }
+    if (receipt.nodeId !== source) {
+      process.stderr.write(`superagent control-plane refused a terminal receipt of the node ${receipt.nodeId} `
+        + `that arrived on the stream of the node ${source}\n`)
+      return
+    }
+    const answer = this.applyWorkerTerminalReceipt(source, receipt)
+    if (!answer.ok) {
+      process.stderr.write(`superagent control-plane refused a terminal receipt: ${answer.reason}\n`)
+    }
+  }
+
+  /**
    * Retire the Session's current token and issue the next generation.
    *
    * The record's `tokenVersion` advances and is persisted before the new token exists, so a restart cannot resurrect an
@@ -8336,7 +8594,9 @@ export class ControlPlane {
     // belongs to and the lifecycle of its Assignment are read at that moment, not when the message was written.
     const before = await this.resolver.resolveForSession(sessionId, 'message')
     if (!before.ok) throw new Error(`Session ${sessionId} is not running: ${before.reason}`)
-    this.requireNodeOnline()
+    // The liveness that matters is the liveness of the machine that holds the Session: a live secondary's own work is
+    // not blocked by the primary's state, and a Session of the primary is still refused while the primary is away.
+    this.requireNodeOnline(this.nodeOfSession(sessionId))
     // A node restart leaves the record confirmed under an older generation while its Agent is gone; the node would refuse
     // the message as "session not loaded" and fail the Assignment. Ensure the Session first, then re-read the record: the
     // ensure re-issues the token and may settle on a status newer than the one read here.
@@ -8505,7 +8765,9 @@ export class ControlPlane {
    * A Session this kernel never created has nothing to stop: its Worker never ran, so the stop is confirmed at once.
    */
   async cancelSession(sessionId: string, reason?: string, actor: AuditActor = 'operator'): Promise<void> {
-    this.requireNodeOnline()
+    // The liveness that matters is the liveness of the machine that holds the Session: a live secondary's own stop is not
+    // blocked by the primary's state, and a Session of the primary is still refused while the primary is away.
+    this.requireNodeOnline(this.nodeOfSession(sessionId))
     const record = this.sessions.get(sessionId)
     // A Session that was never created has no Worker behind it, so there is nothing to stop.
     if (!record) return
@@ -11988,6 +12250,16 @@ export class ControlPlane {
     // The event belongs to the node that sent it: an event of another machine is not this Session's business. The check
     // runs before the recording, because a row the log holds is a row a digest may quote later on.
     if (origin === 'node' && !this.ownsEvent(event)) return
+    // A terminal fact that carries its receipt comes through the very same door the durable channel comes through: the
+    // two channels are one fact, and the fact is applied by one rule whichever of them carries it. The check runs before
+    // the recording, so the console history shows the fact exactly once.
+    if (origin === 'node' && event.type === 'session.status' && event.receipt !== undefined) {
+      this.receiveTerminalReceipt(event, originNodeId)
+      return
+    }
+    // A terminal fact of a Worker that the durable channel already applied: the live stream must not apply it a second
+    // time. The check runs before the recording, so the console history shows the fact exactly once.
+    if (origin === 'node' && event.type === 'session.status' && this.receiptAlreadyApplied(event)) return
     // The facts of a tool call are the narrowest of the events: they name a Session, a role and an Assignment, and a fact
     // that does not match the Session it claims is not a fact about the work at all.
     if (origin === 'node' && event.type === 'tool.fact' && !this.acceptsToolFact(event)) return

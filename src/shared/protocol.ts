@@ -490,10 +490,56 @@ interface EventEnvelope {
   at: string
 }
 
+/**
+ * The Session statuses that end a Session's life.
+ *
+ * They are the statuses a node reports when a Session is really gone: `stopped` after a stop the backend carried out,
+ * `archived` after an archive the backend made durable, and `failed` after the backend itself gave up. `stopping` is not
+ * one of them — it is a transition, and a Session that is stopping is still there.
+ *
+ * The list is the protocol's own, so the node and the control plane cannot drift about what "the Session is over" means.
+ */
+export const WORKER_TERMINAL_STATUSES = ['stopped', 'archived', 'failed'] as const
+/** One of the statuses that end a Session's life. */
+export type WorkerTerminalStatus = (typeof WORKER_TERMINAL_STATUSES)[number]
+
+/**
+ * Whether a Session status ends the Session's life.
+ *
+ * The answer is what tells a terminal fact from an ordinary one: an ordinary status is a moment in the life of a Session
+ * and may be replaced by the next one, while a terminal status is the end of it.
+ */
+export function isWorkerTerminalStatus(status: string): status is WorkerTerminalStatus {
+  return (WORKER_TERMINAL_STATUSES as readonly string[]).includes(status)
+}
+
 /** Events a node reports, discriminated by `type`. A node reports facts; the control plane interprets them. */
 export type NodeEvent =
   | (EventEnvelope & { type: 'node.status'; status: NodeStatus })
-  | (EventEnvelope & { type: 'session.status'; status: SessionStatus })
+  | (EventEnvelope & {
+    type: 'session.status'
+    status: SessionStatus
+    /**
+     * The stable identity of the durable receipt of this terminal fact.
+     *
+     * A node that wrote the fact down before it published it names the receipt here, so the control plane recognises the
+     * two as the very same fact: the live stream and the durable channel never apply it twice. The field is absent when
+     * the node wrote no receipt — an ordinary status, a Session that is not a Worker's, or a node of an older version.
+     */
+    receiptId?: string
+    /**
+     * The durable receipt of this terminal fact, in full.
+     *
+     * The identity alone is not enough: the control plane has to compare the body of the fact with the body the durable
+     * channel carries, or the first of the two would adopt the other's digest and a receipt that says another thing
+     * would pass for the very same fact. The receipt travels with the event, so both channels are checked the same way:
+     * the same node, the same backend, the same Assignment, the same life of the work and the same payload.
+     *
+     * The field is absent when the node wrote no receipt down — an ordinary status, a Session that is not a Worker's, or
+     * a node of an older version. Such a status keeps the meaning it always had.
+     */
+    receipt?: WorkerTerminalReceiptRequest
+  })
   | (EventEnvelope & {
     type: 'session.event'
     kind: 'message' | 'turn-start' | 'turn-end' | 'error' | 'usage' | 'guard.denial'
@@ -1079,4 +1125,61 @@ export interface NodeOutboxCounts {
   readonly pending: number
   /** How many entries were kept because the control plane refused them for good. */
   readonly deadLettered: number
+}
+
+/**
+ * What a node hands over when a Worker Session really ended.
+ *
+ * It is the durable copy of one terminal fact, and it is the node's own word: the node that ran the Worker says which
+ * machine ran it, which work it ran and which life of that work it belonged to. The control plane checks every name
+ * against its own records before it applies anything — the receipt may only ever say what the node already knew.
+ *
+ * **The generations travel with it.** The Assignment's generation and the Session's lifecycle are the two numbers that say
+ * *which* work this is; a receipt of an older life is refused rather than applied to the life that replaced it. The
+ * credential generation is deliberately absent: a terminal fact outlives the token that carried it, and the receipt opens
+ * no route of its own.
+ *
+ * **The identity is stable.** `receiptId` names the fact and the event that carried it: the very same receipt delivered
+ * twice is recognised as the very same receipt, and a receipt that claims the same identity with another body is a
+ * conflict. The node's own run and its own event number are part of it, so two different terminal events stay two facts.
+ */
+export interface WorkerTerminalReceiptRequest {
+  /** The node the caller claims to be; it must be the node whose credential was presented. */
+  readonly nodeId: string
+  /** The backend inside that node that ran the Worker. */
+  readonly backendId: string
+  /** The Ticket the Worker ran. */
+  readonly ticketId: string
+  /** The Assignment the Worker ran. */
+  readonly assignmentId: string
+  /** The control-plane Session of that Worker. */
+  readonly controlSessionId: string
+  /** The terminal status the node reported. */
+  readonly status: WorkerTerminalStatus
+  /** When the node reported it, as an ISO 8601 timestamp. */
+  readonly at: string
+  /** The id of this run of the node; it changes when the node restarts. */
+  readonly bootId: string
+  /** The node's own number of the event that ended the Session. */
+  readonly eventId: number
+  /** The stable identity of this receipt. */
+  readonly receiptId: string
+  /** The lifecycle generation of the Assignment the Worker ran. */
+  readonly assignmentEpoch: number
+  /** The lifecycle generation of the Session that ran it. */
+  readonly sessionLifecycleEpoch: number
+}
+
+/**
+ * The answer to a receipt.
+ *
+ * `accepted` says that the receipt is one this control plane holds — either because it applied it just now or because it
+ * already held it. `applied` says that this very delivery changed something: a receipt that was already applied is
+ * accepted and changes nothing.
+ */
+export interface WorkerTerminalReceiptAnswer {
+  /** Whether the receipt is one this control plane holds. */
+  readonly accepted: boolean
+  /** Whether this delivery changed the control plane's state. */
+  readonly applied: boolean
 }

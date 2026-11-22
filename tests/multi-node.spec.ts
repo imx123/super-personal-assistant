@@ -730,6 +730,33 @@ describe('a control plane whose link to a node broke', () => {
     expect((await ticketOf(onA.ticketId!)).assignment?.nodeId).toBe('node-a')
   }, 60_000)
 
+  it('does not let the primary liveness block the work of a live secondary', async () => {
+    directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
+    const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })
+    const b = await startNode({ nodeId: 'node-b', displayName: '机器 B', token: NODE_B_TOKEN, backendId: 'claude' })
+    await open([a, b])
+    await waitForNode('node-b')
+
+    const onB = await send('创建一个独立工单 @node:node-b 写入 B 的结果')
+    await vi.waitFor(() => expect(b.adapter.calls.some(call => call.startsWith('ensure:'))).toBe(true))
+    const assignmentId = (await ticketOf(onB.ticketId!)).assignment!.id
+
+    // The primary loses its network. Its liveness is not the secondary's business: the work of a Ticket stays on the
+    // machine that holds its files, and that machine is the one that has to be asked.
+    a.link.cutLink()
+    await vi.waitFor(async () => {
+      expect((await nodeStates())['node-a']?.online).toBe(false)
+    }, { timeout: 30_000 })
+
+    // The stop of that Worker still goes out — on the machine that holds the work, and only there.
+    const stopped = await post(`/v1/console/assignments/${assignmentId}/stop`, { reason: 'the work is over' })
+    expect(stopped.status).toBe(200)
+    const stopAnswer = await stopped.json() as { stopped: boolean; error?: string }
+    expect(stopAnswer.stopped).toBe(true)
+    expect(b.adapter.calls).toContain(`cancel:worker-${assignmentId}`)
+    expect(a.adapter.calls).not.toContain(`cancel:worker-${assignmentId}`)
+  }, 90_000)
+
   it('applies a report that is replayed after a lost answer exactly once', async () => {
     directory = mkdtempSync(join(tmpdir(), 'superagent-multi-node-'))
     const a = await startNode({ nodeId: 'node-a', displayName: '机器 A', token: NODE_A_TOKEN, backendId: 'dsh' })

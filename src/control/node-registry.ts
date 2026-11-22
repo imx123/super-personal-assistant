@@ -432,6 +432,11 @@ export class NodeRegistry implements NodeDispatch {
   private noteEvent(nodeId: string, event: NodeEvent): boolean {
     const entry = this.entries.get(nodeId)
     if (entry === undefined) return false
+    // The event must be about the machine it arrived on. A node that names another one is not a fact about this node, and
+    // the entry of that other node is not touched by it either. The check runs **before** anything else: an event of
+    // another machine must not move this node's cursor — the numbers of two nodes are told apart by the node they belong
+    // to — and it must not be announced as this node's fact.
+    if (event.nodeId !== '' && event.nodeId !== nodeId) return true
     if (event.type === 'node.status') {
       // The status must be about the node it arrived on: a node that names another machine is not a fact about this one,
       // and the entry of that other machine is not touched by it. Such a status is not forwarded either — the owner would

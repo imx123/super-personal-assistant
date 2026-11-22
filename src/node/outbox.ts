@@ -37,8 +37,14 @@ import { createHash, randomUUID } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import type { WorkerGenerations } from '../shared/protocol.ts'
 
-/** The kinds of work the outbox carries. Only a Worker report is a fact today. */
-export type OutboxKind = 'worker_report'
+/**
+ * The kinds of work the outbox carries.
+ *
+ * A Worker report is a fact about the work; a Worker terminal receipt is a fact about the end of the work. Both are facts
+ * that must not be lost when the control plane is not there, and both are handed over the same way: written down first,
+ * then sent, then settled.
+ */
+export type OutboxKind = 'worker_report' | 'worker_terminal_receipt'
 
 /**
  * What one entry of the outbox carries.
@@ -511,7 +517,7 @@ export class NodeOutbox {
     }
     const generations = generationsOf(value.generations)
     return {
-      kind: 'worker_report',
+      kind: value.kind === 'worker_terminal_receipt' ? 'worker_terminal_receipt' : 'worker_report',
       path: typeof value.path === 'string' ? value.path : '',
       body: typeof value.body === 'object' && value.body !== null && !Array.isArray(value.body)
         ? value.body as Record<string, unknown> : {},

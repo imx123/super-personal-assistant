@@ -4,7 +4,8 @@
  * It mounts nothing but the node facade — no `Runtime`, Store, Engine, Sources, panel, Web app or `sessionController`.
  * Every value it needs comes from the environment, and a missing or unusable one fails the plugin (and therefore the DSH
  * startup) instead of degrading quietly: a node that cannot listen must not look healthy to a control plane. DSH's own
- * SIGTERM/SIGINT disposes the plugin tree, which closes the listener through the effect registered here.
+ * SIGTERM/SIGINT disposes the plugin tree, which closes the listener and releases the port's own subscription to the
+ * backend through the effects registered here.
  */
 import { mkdirSync, readdirSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
@@ -135,13 +136,25 @@ export async function apply(ctx: Context): Promise<void> {
     // The DSH host is wrapped in the DSH adapter, and the adapter is what the node talks to: it names the backend and it
     // says what the backend can really do. The node can end one running turn of one Session and keep the rest of it, so
     // it says so; it can also say what it proves about one delivery, read from the Session's own persisted history.
-    adapter: new DshBackendAdapter(host) })
+    adapter: new DshBackendAdapter(host),
+    // The node's own outbox is the port's durable channel: a terminal fact about a Worker is written down there before it
+    // is published, so a node that goes away right after it ended a Worker still leaves the fact behind.
+    outbox })
   const server = await startNodeHttpServer({ node, token: environment.token, host: environment.host,
     port: environment.port,
     outboxCounts: () => ({ pending: outbox.pending().length, deadLettered: deadLetterCount(outbox) }) })
+    .catch((error: unknown) => {
+      // The node never listened, so it is not there: the port's own subscription to the backend is released, and the
+      // backend reports nothing to a node that is gone.
+      node.close()
+      throw error
+    })
   ctx.effect(() => () => server.close().then(() => {}, (error: unknown) => {
     ctx.logger.warn('dsh-superagent-node could not close its HTTP server: %s', String(error))
   }))
+  // The port's own subscription to the backend ends with the node: a backend that reports an event after that must not
+  // reach anybody.
+  ctx.effect(() => () => node.close())
   // The outbox is drained on its own rhythm: the entries that are waiting go out as soon as the control plane answers
   // again, and the ones it refused for good are kept for the operator.
   const drain: ReturnType<typeof setInterval> = setInterval(() => {

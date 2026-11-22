@@ -12,7 +12,7 @@ import { SOURCE_REF_KINDS, sourceRefKindOf, type SourceRefInput, type SourceRefK
 import { packagePath } from '../infra/paths.ts'
 import { ROUTER_ATTACHMENT_BYTES, ROUTER_ATTACHMENT_COUNT, WORKER_REPORT_STATES,
   type ArtifactRef, type NodeEvent, type NodeReportConfirmRequest, type NodeTokenExchangeRequest, type RouterModel, type RouterTextAttachment,
-  type WorkerGenerations } from '../shared/protocol.ts'
+  type WorkerGenerations, type WorkerTerminalReceiptRequest, type WorkerTerminalStatus } from '../shared/protocol.ts'
 import { SessionTokenError } from '../shared/session-token.ts'
 import { DeploymentError, type DeploymentScope, type DeploymentSettings } from '../shared/deployment.ts'
 import { CONSOLE_BUNDLE, CONSOLE_CSP, ConsoleAssets } from './console-assets.ts'
@@ -633,6 +633,9 @@ export class ControlPlaneServer {
       // The question a node asks when it lost the answer to its report: was this very call already applied? It is a read
       // and it hands out nothing — no token, no work, no wake-up.
       if (url.pathname === '/v1/nodes/reports/confirm') return await this.handleNodeReportConfirm(req, res)
+      // The durable receipt of a terminal fact about a Worker. It is authenticated by the node's *own* connection
+      // credential and by nothing else, and it hands out nothing: it applies one fact and asks for no token.
+      if (url.pathname === '/v1/nodes/receipts') return await this.handleNodeTerminalReceipt(req, res)
 
       const method = req.method ?? 'GET'
       // Authentication runs before routing, so a route added below can never forget the check. A viewer passes only for
@@ -1724,6 +1727,41 @@ export class ControlPlaneServer {
       parseAppliedMemoryIds(carried.appliedMemoryIds), parseArtifactRefs(carried.artifacts))
     if (!answer.ok) return json(res, answer.status, { error: answer.reason, code: answer.code })
     return json(res, 200, { accepted: answer.accepted })
+  }
+
+  /**
+   * The durable receipt of one terminal fact about a Worker.
+   *
+   * The node proves which node it is with **its own connection credential** — the secret the control plane already holds
+   * for that node — and the operator's console token never opens this route. The body names the work; it never names the
+   * authority: the control plane checks the Ticket, the Assignment, the machine, the backend and the life of that work
+   * against its own records, and answers a refusal with a stable code the node can tell apart.
+   *
+   * **It hands out nothing.** The receipt asks for no token and grants no capability: it says that one Worker really ended,
+   * and the control plane applies that one fact — once, whichever channel carried it.
+   */
+  private async handleNodeTerminalReceipt(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if ((req.method ?? 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed')
+    const nodeId = this.control.nodeOfCredential(bearer(req.headers.authorization))
+    if (nodeId === undefined) throw new HttpError(401, 'A node connection credential is required')
+    const body = await readJson(req)
+    const request: WorkerTerminalReceiptRequest = {
+      nodeId: text(body.nodeId),
+      backendId: text(body.backendId),
+      ticketId: text(body.ticketId),
+      assignmentId: text(body.assignmentId),
+      controlSessionId: text(body.controlSessionId),
+      status: text(body.status) as WorkerTerminalStatus,
+      at: text(body.at),
+      bootId: text(body.bootId),
+      eventId: wholeNumber(body.eventId, 'eventId'),
+      receiptId: stringValue(body.receiptId, 'receiptId', true)!,
+      assignmentEpoch: wholeNumber(body.assignmentEpoch, 'assignmentEpoch'),
+      sessionLifecycleEpoch: wholeNumber(body.sessionLifecycleEpoch, 'sessionLifecycleEpoch'),
+    }
+    const answer = this.control.applyWorkerTerminalReceipt(nodeId, request)
+    if (!answer.ok) return json(res, answer.status, { error: answer.reason, code: answer.code })
+    return json(res, 200, { accepted: answer.accepted, applied: answer.applied })
   }
 
   /**

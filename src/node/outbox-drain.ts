@@ -61,6 +61,8 @@ export interface OutboxDrainOptions {
 const EXCHANGE_PATH = '/v1/nodes/token/exchange'
 /** The route a node asks whether one report call was already applied on. */
 const CONFIRM_PATH = '/v1/nodes/reports/confirm'
+/** The route a node hands a durable terminal receipt of a Worker on. */
+const RECEIPT_PATH = '/v1/nodes/receipts'
 
 /** The default bound on one request of the drain, in milliseconds. */
 export const DEFAULT_OUTBOX_REQUEST_TIMEOUT_MS = 15_000
@@ -86,6 +88,10 @@ export async function drainNodeOutbox(options: OutboxDrainOptions): Promise<Outb
  * out nothing — before it gives the entry up.
  */
 async function deliverEntry(options: OutboxDrainOptions, entry: OutboxEntry): Promise<OutboxDelivery> {
+  // A terminal receipt is a fact about a Session that is already over: its Session token may be long gone, and the receipt
+  // itself grants nothing. It therefore travels on the node's **own** connection credential, which is the one secret a node
+  // always holds, and it asks for no token at all.
+  if (entry.kind === 'worker_terminal_receipt') return deliverReceipt(options, entry)
   const token = options.tokenOf(entry.sessionId)
   if (token === undefined) {
     // The node does not know a token for that Session any more. The exchange is the only way to get one, and it is the
@@ -106,6 +112,31 @@ async function deliverEntry(options: OutboxDrainOptions, entry: OutboxEntry): Pr
     return answerOf(options, entry, retry)
   }
   return answerOf(options, entry, answered)
+}
+
+/**
+ * Hand one terminal receipt over.
+ *
+ * The receipt travels on the node's own connection credential — the secret the control plane already holds for this node —
+ * and on nothing else: it asks for no Session token, it grants no capability, and the control plane checks the work it
+ * names against its own records before it applies anything.
+ *
+ * A refusal with a stable code is final: the work is stale, the receipt belongs to another machine or another body claims
+ * the same identity. Everything else — a network that is down, a control plane that is restarting — is temporary, and the
+ * entry stays in the outbox with a bounded backoff.
+ */
+async function deliverReceipt(options: OutboxDrainOptions, entry: OutboxEntry): Promise<OutboxDelivery> {
+  if (options.nodeToken === '') {
+    // The node holds no connection credential, so there is no door this receipt could ever go through. That will not
+    // change by trying again, so the entry is kept for the operator instead of being retried for ever.
+    return { kind: 'reject', reason: 'this node has no connection credential, so it cannot hand a terminal receipt over' }
+  }
+  const answered = await send(options, options.nodeToken, entry, RECEIPT_PATH)
+  if (answered.ok) return { kind: 'delivered' }
+  if (answered.status === 400 || answered.status === 403 || answered.status === 404 || answered.status === 409) {
+    return { kind: 'reject', reason: await reasonOf(answered) }
+  }
+  return { kind: 'retry', reason: `the control plane answered ${answered.status}` }
 }
 
 /**
@@ -193,11 +224,14 @@ interface Answer {
  * The identity of the original call travels with it, so the control plane recognises the replay as the very same call
  * and never applies the report twice. The body is the very body the first attempt carried: the report the control plane
  * applies is the report the node holds.
+ *
+ * The route may be named explicitly: a terminal receipt does not go to the route its entry remembers but to the one that
+ * opens for the node's own connection credential.
  */
-async function send(options: OutboxDrainOptions, token: string, entry: OutboxEntry): Promise<Answer> {
+async function send(options: OutboxDrainOptions, token: string, entry: OutboxEntry, path?: string): Promise<Answer> {
   const headers: Record<string, string> = { authorization: `Bearer ${token}`, 'content-type': 'application/json' }
   headers['x-superagent-call-id'] = entry.callKey
-  return request(options, `${baseOf(options)}${entry.path}`, {
+  return request(options, `${baseOf(options)}${path ?? entry.path}`, {
     method: 'POST', headers, body: JSON.stringify(entry.body),
   })
 }
