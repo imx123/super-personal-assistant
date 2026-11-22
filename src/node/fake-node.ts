@@ -1,7 +1,10 @@
 import { mkdirSync } from 'node:fs'
 import {
   NODE_CAPABILITY_DELIVERY_EVIDENCE,
+  NODE_CAPABILITY_GIT_REVIEW_DIFF,
+  NODE_CAPABILITY_SESSION_RESUME,
   NODE_CAPABILITY_TURN_INTERRUPT,
+  NODE_CAPABILITY_TWO_STAGE_RECEIPT,
   NODE_PROTOCOL_VERSION,
   type DeliveryEvidence,
   type NodeCommand,
@@ -100,10 +103,13 @@ export class FakeNode implements NodePort {
    * The capabilities this node reports.
    *
    * The fake's own capabilities are always part of the answer: they are what it can really do, and a node that hides
-   * them would make the control plane refuse an action the node would have carried out.
+   * them would make the control plane refuse an action the node would have carried out. The fake can end one running turn
+   * of one Session, it knows which turn of it read which message (so its receipt has both stages), it resumes a Session
+   * under its own id, and it serves the read-only Git review of a Project's workspace.
    */
   private capabilitiesOf(reported: readonly string[] | undefined): string[] {
-    const own = this.options.capabilities ?? [NODE_CAPABILITY_TURN_INTERRUPT, NODE_CAPABILITY_DELIVERY_EVIDENCE]
+    const own = this.options.capabilities ?? [NODE_CAPABILITY_TURN_INTERRUPT, NODE_CAPABILITY_DELIVERY_EVIDENCE,
+      NODE_CAPABILITY_TWO_STAGE_RECEIPT, NODE_CAPABILITY_SESSION_RESUME, NODE_CAPABILITY_GIT_REVIEW_DIFF]
     return [...new Set([...own, ...(reported ?? [])])]
   }
 

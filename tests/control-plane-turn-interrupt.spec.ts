@@ -586,9 +586,15 @@ describe('the interrupt of a turn', () => {
 
     const response = await post(`/v1/console/sessions/${ROUTER}/interrupt`, {})
     expect(response.status).toBe(409)
-    expect(await response.json()).toMatchObject({ error: expect.stringContaining('cannot interrupt a turn') })
+    const body = await response.json() as { error: string; code?: string }
+    expect(body.error).toContain('cannot interrupt a turn')
+    // The refusal names its own code, so a program can tell it from any other failure.
+    expect(body.code).toBe('UNSUPPORTED_CAPABILITY')
     // The turn is still running: nothing was ended.
     expect(node.sessions.get(ROUTER)?.status).toBe('running')
+    // And the Session was not cancelled in the turn's place: a turn the backend cannot end is never answered with the
+    // destruction of the whole Session.
+    expect(node.commands.filter(command => command.type === 'session.cancel')).toEqual([])
   })
 
   it('reports a node that refused the interrupt, without claiming the turn ended', async () => {

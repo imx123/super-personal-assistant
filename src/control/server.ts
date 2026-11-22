@@ -695,8 +695,12 @@ export class ControlPlaneServer {
       }
       if (error instanceof HttpError) return json(res, error.status, { error: error.message })
       if (error instanceof DeploymentError) return json(res, error.status, { error: error.message })
-      // A refused operator action: the request was understood and the domain's own rules forbid it.
-      if (error instanceof OperatorError) return json(res, error.status, { error: error.message })
+      // A refused operator action: the request was understood and the domain's own rules forbid it. The code, when the
+      // refusal names one, tells the caller what to do — a backend that cannot end a turn is `UNSUPPORTED_CAPABILITY`, and
+      // never a stop of the whole Session.
+      if (error instanceof OperatorError) {
+        return json(res, error.status, { error: error.message, ...(error.code === undefined ? {} : { code: error.code }) })
+      }
       // A bad, expired or mismatched Session token is an authentication failure, never a server bug.
       if (error instanceof SessionTokenError) return json(res, 401, { error: error.message })
       if (error instanceof ToolCallError) return json(res, TOOL_STATUS[error.code], { error: error.message })

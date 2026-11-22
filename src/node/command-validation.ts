@@ -7,11 +7,17 @@
  */
 import { NODE_PROTOCOL_VERSION, type NodeCommand } from '../shared/protocol.ts'
 
-/** Why a node refused a command; `execution-failed` is the node's fault, the other three are the caller's. */
+/**
+ * Why a node refused a command.
+ *
+ * `execution-failed` is the node's own fault, `unsupported-capability` is the backend's: the command is well formed and the
+ * node understood it, but the backend behind the node cannot carry it out at all. The other three are the caller's.
+ */
 export type NodeCommandErrorCode =
   | 'unsupported-protocol-version'
   | 'unknown-command'
   | 'invalid-command'
+  | 'unsupported-capability'
   | 'execution-failed'
 
 /**

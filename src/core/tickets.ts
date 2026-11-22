@@ -1105,8 +1105,12 @@ export class Tickets extends EnginePart {
   private newAssignment(ticket: Ticket): Assignment {
     this.refuseManualStop(ticket)
     if (this.projectPaused(ticket)) throw new UserError('projectPaused')
+    // The Session id is written under both names: `controlSessionId` is the domain's own name, and `sessionId` is the
+    // older one, mirrored so a caller that still reads it keeps working. A record persisted before the rename carries
+    // only the older name, and `assignmentSessionId` reads either.
+    const sessionId = workerSessionId(ticket.id, this.transferCount(ticket))
     const assignment: Assignment = { id: key('assignment', ticket.id, String(ticket.assignments.length)), state: 'pending',
-      createdAt: this.now(), sessionId: workerSessionId(ticket.id, this.transferCount(ticket)) }
+      createdAt: this.now(), controlSessionId: sessionId, sessionId }
     ticket.assignments.push(assignment)
     delete ticket.delivery
     return assignment

@@ -1,7 +1,7 @@
 /** A `NodePort` over the node's HTTP + SSE transport; no DSH imports. */
 import { randomUUID } from 'node:crypto'
-import { NODE_PROTOCOL_VERSION, NodeUnconfirmedError, type DeliveryEvidence, type DeliveryEvidenceState, type NodeCommand,
-  type NodeEvent, type NodePort, type SessionInspection } from '../shared/protocol.ts'
+import { NODE_PROTOCOL_VERSION, NodeRefusalError, NodeUnconfirmedError, type DeliveryEvidence, type DeliveryEvidenceState,
+  type NodeCommand, type NodeEvent, type NodePort, type SessionInspection } from '../shared/protocol.ts'
 
 export interface HttpNodePortOptions {
   /** Base URL of the node server, such as `http://127.0.0.1:4310`. */
@@ -35,6 +35,17 @@ const DEFAULT_RECONNECT_DELAY_MS = 250
 const DEFAULT_MAX_RECONNECT_DELAY_MS = 5_000
 /** The default bound on one `send`; a heartbeat must settle well within its interval so the loop can retry. */
 export const DEFAULT_COMMAND_TIMEOUT_MS = 10_000
+
+/** The code a node reported with its refusal, when it reported one. */
+function refusalCode(body: string): string | undefined {
+  try {
+    const value = JSON.parse(body) as { code?: unknown }
+    return typeof value.code === 'string' ? value.code : undefined
+  } catch {
+    // A body that is not JSON carries no code: the refusal is still a refusal, only an unnamed one.
+    return undefined
+  }
+}
 
 interface Subscription {
   listener: (event: NodeEvent) => void
@@ -155,7 +166,8 @@ export class HttpNodePort implements NodePort {
       })
       if (response.ok) return
       const detail = await response.text().catch(() => '')
-      throw new Error(`Node rejected ${command.type}: HTTP ${response.status}${detail ? `: ${detail.slice(0, 500)}` : ''}`)
+      throw new NodeRefusalError(refusalCode(detail),
+        `Node rejected ${command.type}: HTTP ${response.status}${detail ? `: ${detail.slice(0, 500)}` : ''}`)
     } catch (error) {
       // Aborting a fetch does not consistently preserve the abort reason across implementations, so the timeout flag is the
       // authority: a caller-owned abort still surfaces unchanged, a timeout always reports the node that never answered.

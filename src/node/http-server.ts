@@ -63,7 +63,10 @@ function parseCommand(value: unknown): NodeCommand {
   return validateNodeCommand(value)
 }
 
-/** The HTTP status a refused command deserves: an unknown command or protocol is bad input, bad fields unprocessable. */
+/**
+ * The HTTP status a refused command deserves: an unknown command or protocol is bad input, bad fields unprocessable, a
+ * backend that cannot carry the command out at all is a conflict, and a failed execution is the node's own error.
+ */
 function commandStatus(error: NodeCommandError): number {
   switch (error.code) {
     case 'unsupported-protocol-version':
@@ -71,6 +74,8 @@ function commandStatus(error: NodeCommandError): number {
       return 400
     case 'invalid-command':
       return 422
+    case 'unsupported-capability':
+      return 409
     case 'execution-failed':
       return 500
   }

@@ -26,7 +26,7 @@ import { statedPreferenceOf } from '../memory/stated-preference.ts'
 import { scopeOf, type MemoryCaller, type MemorySourceRecord, type SourceRefInput, type SourceRefKind } from '../memory/memory-scope.ts'
 import { redact } from '../infra/redact.ts'
 import { dataFence } from '../infra/text.ts'
-import { NODE_CAPABILITY_DELIVERY_EVIDENCE, NODE_CAPABILITY_TURN_INTERRUPT, NODE_PROTOCOL_VERSION, NodeUnconfirmedError, PROJECT_GATE_CONDITIONS,
+import { NODE_CAPABILITY_DELIVERY_EVIDENCE, NODE_CAPABILITY_TURN_INTERRUPT, NODE_ERROR_UNSUPPORTED_CAPABILITY, NODE_PROTOCOL_VERSION, NodeRefusalError, NodeUnconfirmedError, PROJECT_GATE_CONDITIONS,
   GUARD_DENIAL_REASON_CODES, type DeliveryEvidence, type GuardDenialReasonCode, type ProjectGateCondition } from '../shared/protocol.ts'
 import type { ConsoleRuntimeSettings, NodeCommand, NodeEvent, NodePort, NodeRegistration, NodeStatus, OperatorStop, ReviewDiffResult, RoleProfile, RouterModel,
   RouterOptions, RouterTextAttachment,
@@ -637,10 +637,11 @@ export class ProjectScopeViolationError extends ToolCallError {
  *
  * The request was understood and the domain's own rules forbid it: the Session was revoked, the Project is over, the
  * Worker still runs. The status says which kind of refusal it is, so the console can show the reason instead of a
- * generic failure.
+ * generic failure. The code, when there is one, names the refusal in the words a program can act on: a backend that cannot
+ * end a turn is refused with `UNSUPPORTED_CAPABILITY`, never with a stop of the whole Session.
  */
 export class OperatorError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly code?: string) {
     super(message)
     this.name = 'OperatorError'
   }
@@ -1281,7 +1282,8 @@ export interface RouterHandoffRecord {
  *
  * `interrupted` says that the turn was ended and `confirmed` that the node itself said so. A refusal is named by
  * `refusal`, so a caller can tell "there was no turn to interrupt" from "the node does not know how" and from "the node
- * refused" without reading the diagnostic.
+ * refused" without reading the diagnostic. A refusal that names a code says *why* in the words a program can act on: the
+ * `UNSUPPORTED_CAPABILITY` of a backend that cannot end a turn is never answered with a stop of the whole Session.
  */
 export interface InterruptOutcome {
   /** Whether the turn was ended. */
@@ -1294,6 +1296,8 @@ export interface InterruptOutcome {
   error?: string
   /** The kind of refusal, when the request itself was refused. */
   refusal?: 'no-running-turn' | 'unsupported' | 'stopped' | 'revoked' | 'replaced'
+  /** The code of the refusal, when the refusal names one. */
+  code?: string
 }
 
 /**
@@ -8157,7 +8161,7 @@ export class ControlPlane {
     }
     if (outcome.refusal === 'unsupported') {
       throw new OperatorError(409, `The node ${this.options.nodeId} cannot interrupt a turn: it does not offer `
-        + `"${NODE_CAPABILITY_TURN_INTERRUPT}"`)
+        + `"${NODE_CAPABILITY_TURN_INTERRUPT}"`, NODE_ERROR_UNSUPPORTED_CAPABILITY)
     }
     if (outcome.refusal === 'stopped') {
       throw new OperatorError(409, `The Session ${sessionId} was stopped by an operator and has no turn to interrupt`)
@@ -8222,7 +8226,9 @@ export class ControlPlane {
       return { interrupted: false, confirmed: false, error: resolution.reason }
     }
     if (!this.nodeSupportsTurnInterrupt()) {
-      return { interrupted: false, confirmed: false, refusal: 'unsupported',
+      // The backend cannot end one turn. The request is refused with its own code, and the Session is left alone: a
+      // cancellation of the whole Session is not what the operator asked for and would end the work they wanted to keep.
+      return { interrupted: false, confirmed: false, refusal: 'unsupported', code: NODE_ERROR_UNSUPPORTED_CAPABILITY,
         error: `The node ${this.options.nodeId} does not offer "${NODE_CAPABILITY_TURN_INTERRUPT}"` }
     }
     const turn = this.sessionTurns.get(sessionId)
@@ -8241,6 +8247,12 @@ export class ControlPlane {
       await this.options.node.send({ ...this.base(this.uniqueKey('interrupt', sessionId)), type: 'session.interrupt',
         sessionId, ...(reason ? { reason } : {}), turn })
     } catch (error) {
+      // A node that refused because its backend cannot end a turn is refused in the same words as the local check: the
+      // turn is still running and the Session is untouched.
+      if (error instanceof NodeRefusalError && error.code === 'unsupported-capability') {
+        return { interrupted: false, confirmed: false, refusal: 'unsupported', code: NODE_ERROR_UNSUPPORTED_CAPABILITY,
+          error: redact(messageOf(error)).slice(0, 300) }
+      }
       return { interrupted: false, confirmed: false, error: redact(messageOf(error)).slice(0, 300) }
     }
     return { interrupted: true, confirmed: true, turn }
@@ -9917,8 +9929,10 @@ export class ControlPlane {
         const assignment = ticket.assignments.find(entry => entry.id === id)
         if (assignment === undefined) return undefined
         // The machine the work really ran on: the Session that ran it, and nothing else. A fact about that machine may
-        // be credited by this work, and by no other.
-        const worker = assignment.sessionId === undefined ? undefined : this.sessions.get(assignment.sessionId)
+        // be credited by this work, and by no other. The Assignment names the Session under the name it carries today, and
+        // a record persisted before the rename still names it under the older one.
+        const workerSession = assignment.controlSessionId ?? assignment.sessionId
+        const worker = workerSession === undefined ? undefined : this.sessions.get(workerSession)
         return {
           at: assignment.endedAt ?? assignment.startedAt ?? assignment.createdAt,
           authoritative: assignment.state === 'ended',

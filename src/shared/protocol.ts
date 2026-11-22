@@ -721,3 +721,108 @@ export interface DeliveryEvidence {
   /** Why the node answers this way, in its own bounded words. */
   readonly reason?: string
 }
+
+// === MULTI-NODE & ADAPTER V1 ===
+
+/**
+ * What one backend can really do.
+ *
+ * The four facts are the ones a caller needs before it offers an action: a running turn may be ended while the Session
+ * itself lives on, a delivery is reported in two stages (the inbox took it, and a turn of the Session read it), a Session
+ * may be resumed by the backend's own id after a restart, and the backend's workspace may be read with the read-only Git
+ * review.
+ *
+ * Every field is the backend's own answer. A backend that cannot do a thing says `false` for it: nothing is assumed from
+ * the name of a backend, and one backend of a kind never lends another its abilities. A backend whose receipt stops at the
+ * inbox says `twoStageReceipt: false` rather than pretending that a turn read the message.
+ */
+export interface BackendCapabilities {
+  /** The backend can end one running turn of one Session and keep the rest of the Session. */
+  readonly turnInterrupt: boolean
+  /** The backend proves both that a message is in the inbox and that a turn of the Session read it. */
+  readonly twoStageReceipt: boolean
+  /** The backend can resume a Session by the backend's own id after a restart. */
+  readonly sessionResume: boolean
+  /** The backend's workspace can be read with the read-only Git review. */
+  readonly gitReviewDiff: boolean
+}
+
+/**
+ * The capability a node advertises when its backend can resume a Session by the backend's own id.
+ *
+ * The capability is what keeps the promise checkable: a node that does not advertise it is never asked to resume, and the
+ * control plane says plainly that the backend cannot instead of pretending a Session came back.
+ */
+export const NODE_CAPABILITY_SESSION_RESUME = 'session-resume'
+
+/**
+ * The capability a node advertises when its backend can serve the read-only Git review of a Project's workspace.
+ *
+ * A backend that cannot review its workspace never receives the review command, so a Project's PM is told that the
+ * review is not available rather than shown an empty diff that looks like a clean workspace.
+ */
+export const NODE_CAPABILITY_GIT_REVIEW_DIFF = 'git-review-diff'
+
+/**
+ * The capability a node advertises when its backend reports a delivery in two stages.
+ *
+ * The capability is what tells the console which receipt to show: a node that advertises it may say that a turn of the
+ * Session read the message, and a node that does not may only say that the message is in the inbox. The two are different
+ * facts, and the second is never shown as the first.
+ */
+export const NODE_CAPABILITY_TWO_STAGE_RECEIPT = 'two-stage-receipt'
+
+/**
+ * The reason a command was refused because the backend cannot carry it out at all.
+ *
+ * It is its own code and never a general failure: a pure turn interrupt that the backend cannot do is refused with this
+ * code, and it is never answered with a cancellation of the whole Session — that would end the Session the operator asked
+ * to keep.
+ */
+export const NODE_ERROR_UNSUPPORTED_CAPABILITY = 'UNSUPPORTED_CAPABILITY'
+
+/**
+ * A command a node answered and refused.
+ *
+ * The node's own answer carries the reason and, when it has one, the code of the refusal: a backend that cannot end a turn
+ * refuses with `unsupported-capability`, and the control plane turns that into the {@link NODE_ERROR_UNSUPPORTED_CAPABILITY}
+ * a caller can act on. A refusal is the opposite of a lost answer: the node said no, and the command did not happen.
+ */
+export class NodeRefusalError extends Error {
+  constructor(readonly code: string | undefined, message: string) {
+    super(message)
+    this.name = 'NodeRefusalError'
+  }
+}
+
+/**
+ * The identity of one runtime backend Session.
+ *
+ * A backend's own session id is only meaningful inside the backend that handed it out: two adapters may answer with the
+ * very same string, and two nodes may run the same kind of backend with the same ids. The whole tuple is therefore the
+ * identity, and every index of a runtime Session is keyed by it.
+ */
+export interface BackendSessionKey {
+  /** The node the backend runs on. */
+  readonly nodeId: string
+  /** The backend the Session runs in, inside that node. */
+  readonly backendId: string
+  /** The backend's own id for the Session. */
+  readonly backendSessionId: string
+}
+
+/**
+ * What a node's advertised capability names say about the backend behind it.
+ *
+ * The names are the wire form of {@link BackendCapabilities}: a node says which of them it offers, and the matrix is read
+ * back from that list. A name that is not there is a capability the node does not claim, and the matrix says so.
+ */
+export function backendCapabilitiesOf(names: readonly string[] | undefined): BackendCapabilities {
+  const offered = new Set(names ?? [])
+  return {
+    turnInterrupt: offered.has(NODE_CAPABILITY_TURN_INTERRUPT),
+    twoStageReceipt: offered.has(NODE_CAPABILITY_TWO_STAGE_RECEIPT),
+    sessionResume: offered.has(NODE_CAPABILITY_SESSION_RESUME),
+    gitReviewDiff: offered.has(NODE_CAPABILITY_GIT_REVIEW_DIFF),
+  }
+}

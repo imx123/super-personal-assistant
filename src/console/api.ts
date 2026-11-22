@@ -996,7 +996,10 @@ export interface LiveStateAssignment {
   assignmentId: string
   ticketId: string
   state: string
+  /** The Session that runs it, under the older name; kept for the clients that already read it. */
   sessionId?: string
+  /** The control-plane Session that runs it, under the name the domain now gives it. */
+  controlSessionId?: string
   /** The state of the Assignment's own last report; the report's text is not part of it. */
   reportState?: string
   epoch: number

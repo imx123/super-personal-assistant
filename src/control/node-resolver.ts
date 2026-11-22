@@ -1,6 +1,6 @@
 // Shared execution target contract for next and feat/multi-node.
 import type { ProjectProfile, Ticket } from '../core/index.ts'
-import { NODE_CAPABILITY_TURN_INTERRUPT, type NodeStatus, type SessionRecord, type SessionRole } from '../shared/protocol.ts'
+import { backendCapabilitiesOf, type NodeStatus, type SessionRecord, type SessionRole } from '../shared/protocol.ts'
 
 export interface ExecutionTargetBinding {
   readonly nodeId: string;
@@ -208,14 +208,10 @@ export class SingleNodeResolver implements NodeResolver<ResolvedTarget> {
         backendId: this.host.backendId,
         kind: this.host.backendId,
         available: status?.online !== false,
-        capabilities: {
-          turnInterrupt: capabilities.includes(NODE_CAPABILITY_TURN_INTERRUPT),
-          // The node protocol has no two-stage receipt yet: a message is known to be in the inbox, never known to have
-          // been read by a turn.
-          twoStageReceipt: false,
-          sessionResume: true,
-          gitReviewDiff: true,
-        },
+        // What the node's own advertisement says its backend can do. A capability the node does not name is one it does
+        // not claim: the matrix is read back from the names, so a node whose backend cannot end a turn says so and the
+        // console does not offer the action.
+        capabilities: backendCapabilitiesOf(capabilities),
       }],
     }]
   }

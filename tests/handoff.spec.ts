@@ -109,7 +109,9 @@ describe('same-Project Ticket handoff', () => {
     await h.engine.transferTicket(project.id, project.pmSessionId, ticket!.id, { reason: 'One', summary: 'First' })
     await h.engine.transferTicket(project.id, project.pmSessionId, ticket!.id, { reason: 'Two', summary: 'Second' })
     const stored = h.repo.tickets.get(ticket!.id)!
-    expect(stored.assignments.map(assignment => assignment.sessionId)).toEqual([workerSessionId(ticket!.id),
+    // The Assignment names the Session it runs under the control plane's own name; a record persisted before the rename
+    // still names it under the older one, and the domain reads both.
+    expect(stored.assignments.map(assignment => assignmentSessionId(ticket!.id, assignment))).toEqual([workerSessionId(ticket!.id),
       `${workerSessionId(ticket!.id)}-h1`, `${workerSessionId(ticket!.id)}-h2`])
     expect(stored.handoffs!.map(handoff => handoff.to.sessionId)).toEqual([`${workerSessionId(ticket!.id)}-h1`,
       `${workerSessionId(ticket!.id)}-h2`])

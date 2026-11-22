@@ -212,9 +212,15 @@ export function ticketOfSession(sessionId: string): string | undefined {
   const handedOff = /^(.*)-h\d+$/.exec(rest)
   return handedOff ? handedOff[1] : rest
 }
-/** The Session id an Assignment's Worker runs in; Assignments recorded before handoffs have none and ran in the base Session. */
-export const assignmentSessionId = (ticketId: string, assignment: Pick<Assignment, 'sessionId'>): string =>
-  assignment.sessionId ?? workerSessionId(ticketId)
+/**
+ * The Session id an Assignment's Worker runs in.
+ *
+ * The control plane's own id is what it reads: the name the Assignment carries under `controlSessionId`, the mirrored
+ * older name `sessionId` a record persisted before the rename still carries, and — for an Assignment recorded before
+ * handoffs, which carries neither — the base Session it ran in.
+ */
+export const assignmentSessionId = (ticketId: string, assignment: Pick<Assignment, 'controlSessionId' | 'sessionId'>): string =>
+  assignment.controlSessionId ?? assignment.sessionId ?? workerSessionId(ticketId)
 /** The Session id of a Ticket's latest Assignment, which is the Worker's current one. */
 export function latestSessionId(ticket: Pick<Ticket, 'id' | 'assignments'>): string {
   const assignment = latestAssignment(ticket)
@@ -345,7 +351,20 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  /** The Worker Session this Assignment's worker runs in; absent for Assignments recorded before handoffs. */
+  /**
+   * The control-plane Session this Assignment's Worker runs in.
+   *
+   * It is the control plane's own id — `worker-<ticketId>`, or `worker-<ticketId>-h<n>` after a handoff — and it stays
+   * stable whatever node or backend runs the Worker's turn. Absent for Assignments recorded before handoffs.
+   */
+  controlSessionId?: string
+  /**
+   * The older name of {@link Assignment.controlSessionId}, kept as a mirrored compatibility alias.
+   *
+   * A record persisted before the rename still carries only this name, and it is read as if it carried
+   * `controlSessionId`. A new record writes both names with the same value, so a caller that still reads `sessionId`
+   * keeps working while the domain's own name stays `controlSessionId`.
+   */
   sessionId?: string
   report?: { state: ReportState; summary: string; at: string }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */

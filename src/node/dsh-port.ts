@@ -1,18 +1,21 @@
 /**
- * A `NodePort` over a real DSH-backed node: the protocol's commands become narrow `DshPortHost` calls, and the host's
- * Session events become protocol events stamped with this node's identity and ordering. It imports no DSH module, so the
- * command and event mapping stays testable with a fake host; only `dsh-port-host.ts` names `@deepseek-ai/*`.
+ * A `NodePort` over one backend adapter: the protocol's commands become narrow adapter calls, and the adapter's Session
+ * events become protocol events stamped with this node's identity and ordering.
+ *
+ * The port itself is backend-neutral — it names no DSH type and no other backend either — so a node may run several
+ * backends, each behind its own port, and the control plane sees the same protocol in every case. The DSH adapter lives in
+ * `adapters/dsh-backend-adapter.ts`; this module keeps the command mapping, the workspace containment and the envelopes.
  */
 import { mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { NODE_PROTOCOL_VERSION, type DeliveryEvidence, type NodeCommand, type NodeEvent, type NodePort, type NodeStatus, type RoleProfile,
-  type RouterModel, type SessionInspection, type SessionRole } from '../shared/protocol.ts'
+import { NODE_PROTOCOL_VERSION, type DeliveryEvidence, type NodeCommand, type NodeEvent, type NodePort, type NodeStatus,
+  type SessionInspection, type SessionRole } from '../shared/protocol.ts'
 import { workspaceDirectory } from '../shared/workspace-path.ts'
+import { DshBackendAdapter, type DshPortHost } from './adapters/dsh-backend-adapter.ts'
+import type { BackendAdapter, BackendEvent } from './adapter.ts'
+import { BackendSessionIndex } from './adapter.ts'
 import { NodeCommandError, validateNodeCommand } from './command-validation.ts'
 import { reviewWorkspace, type ReviewDiffLimits } from './review-diff.ts'
-
-/** Omits a field from each member of a union, so a discriminated command or event keeps its narrowing. */
-type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
 
 /**
  * The roles a node runs a Session for.
@@ -20,88 +23,35 @@ type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K>
  * The protocol's `SessionRole` also names the `scout`, which the node never runs: a node ensures a PM, a Worker, the
  * Router or the memory manager, and nothing else.
  */
-export type NodeSessionRole = 'pm' | 'worker' | 'router' | 'manager'
+export type { NodeSessionRole } from './adapter.ts'
 
 /**
- * One event the host reports, before the port stamps its envelope.
+ * One event the backend reports, before the port stamps its envelope.
  *
- * The host knows the Session it watched and what the backend did; the port owns the protocol version, the node id, the
- * per-node `seq` and the timestamp, so a host cannot forge ordering or identity. `projectId`, `role` and `assignmentId`
- * are optional: the port fills them from the Sessions it created, and a host may supply them when it knows better.
+ * The backend knows the Session it watched and what the backend did; the port owns the protocol version, the node id, the
+ * per-node `seq` and the timestamp, so a backend cannot forge ordering or identity. `projectId`, `role` and `assignmentId`
+ * are optional: the port fills them from the Sessions it created, and a backend may supply them when it knows better.
  */
-export type DshPortEvent = DistributiveOmit<NodeEvent,
-  'protocolVersion' | 'nodeId' | 'projectId' | 'role' | 'assignmentId' | 'seq' | 'at'> & {
-  projectId?: string
-  role?: SessionRole
-  assignmentId?: string
-}
+export type DshPortEvent = BackendEvent
 
-/**
- * Everything the port needs from the node behind it, as narrow calls.
- *
- * The port never holds a DSH Context or an Agent: it turns one command into one host call and republishes the host's
- * events, so a test drives the whole mapping with a fake host.
- */
-export interface DshPortHost {
-  /**
-   * Resolve or create a Session in `workspace`, install the role prompt once when there is one, and — when the host
-   * knows a control URL — register the control-plane proxy tools that call it with `sessionToken`.
-   */
-  ensureSession(input: { sessionId: string; workspace: string; title: string; role: NodeSessionRole; prompt?: string
-    /** The control plane's role definition, complete: the node applies its preset, permission and model. */
-    profile: RoleProfile
-    /** The control plane's short-lived token; the host hands it to the proxy tools, never to the prompt. */
-    sessionToken: string
-    /** The Ticket a Worker Session executes, when the command names one. */
-    ticketId?: string
-    /** The Assignment a Worker Session executes. */
-    assignmentId?: string }): Promise<void>
-  /**
-   * Deliver `text` to the Session's next turn, once per idempotency key; rejects when the backend refused it.
-   *
-   * A `sessionToken` is the control plane's latest token for the Session. The node has no signing secret, so this is a
-   * pass-through, not a local verification: the control plane's tool routes remain the verifier.
-   */
-  promptSession(sessionId: string, idempotencyKey: string, text: string, sessionToken?: string,
-    inputIds?: readonly string[], routerModel?: RouterModel): Promise<void>
-  /** Cancel the Session's current turn and resolve once that turn has settled; keep unclaimed messages. */
-  cancelSession(sessionId: string, reason?: string): Promise<void>
-  /**
-   * Interrupt the Session's current turn, and only that turn.
-   *
-   * The host resolves after it saw that turn end: the confirmation is the turn's own end, never the Session's idleness —
-   * an idle Session may still have work queued behind it, and `whenIdle` would follow that work instead of the turn.
-   *
-   * `turn` names the turn the caller believes is running; a host that is already running another turn refuses instead
-   * of ending that one.
-   *
-   * The call is optional, because a host that does not offer it is an older node: the port refuses the command with a
-   * plain reason instead of pretending the turn ended.
-   */
-  interruptSession?(sessionId: string, options: { turn?: number; reason?: string }): Promise<void>
-  /** Archive the Session with the host; rejects when the archive did not happen. */
-  archiveSession(sessionId: string): Promise<void>
-  /** Report what the host knows about one Session, without changing it. */
-  inspectSession(sessionId: string, routerDetails?: true): Promise<SessionInspection>
-  /**
-   * What the host can prove about one delivery.
-   *
-   * The question names the Session and the exact key, and the answer is what the host can prove from the Session's own
-   * persisted history. The call is optional, because a host that cannot answer is an older node: the port then says
-   * plainly that the outcome is unknown instead of claiming the message never arrived.
-   */
-  evidenceSession?(sessionId: string, deliveryKey: string): Promise<DeliveryEvidence>
-  /** Set the Session's permission preset by name. */
-  setPermission(sessionId: string, permission: string): void
-  /** Report the Session events the host observes; returns the disposer that stops reporting. */
-  onEvent(listener: (event: DshPortEvent) => void): () => void
-  /** The node's live status, which the port stamps `online` and `at` on when a command asks for it. */
-  nodeStatus(): NodeStatus
-}
+/** The DSH-backed host the port drives; it is the DSH adapter's own narrow surface. */
+export type { DshPortHost } from './adapters/dsh-backend-adapter.ts'
 
 export interface DshNodePortOptions {
-  /** The node behind this port. */
-  host: DshPortHost
+  /**
+   * The backend behind this port.
+   *
+   * It is the port's own view of the backend, and it is what says what the backend can do. A node that runs several
+   * backends gives each one its own port.
+   */
+  adapter?: BackendAdapter
+  /**
+   * The DSH host behind this port.
+   *
+   * It is the older way to say the same thing: the port wraps it in the DSH adapter. A deployment that passes an adapter
+   * itself is the new way, and the two are never used together.
+   */
+  host?: DshPortHost
   /** Stable id of the node; every event carries it and the control plane routes by it. */
   nodeId: string
   /** Absolute node root; no command may name a workspace outside it. */
@@ -127,14 +77,22 @@ export function nodeWorkspace(root: string, workspace: string): string {
 }
 
 /**
- * The `NodePort` a DSH node exposes over HTTP.
+ * The `NodePort` a node exposes over HTTP.
  *
  * It executes each command at most once per idempotency key (a duplicate arriving during the run awaits that same run),
- * maps commands onto the host, and republishes the host's Session events with a monotonically increasing `seq`. It
- * reports no Session status of its own except the archive fact it performed: every other status comes from the backend.
+ * maps commands onto the backend adapter, and republishes the adapter's Session events with a monotonically increasing
+ * `seq`. It reports no Session status of its own except the archive fact it performed: every other status comes from the
+ * backend.
  */
 export class DshNodePort implements NodePort {
-  private readonly host: DshPortHost
+  /**
+   * The runtime backend Sessions this port knows, by the whole tuple.
+   *
+   * A backend's own session id is only unique inside the backend that handed it out, so the index keys every entry by the
+   * node, the backend and the backend's own id: two adapters that answer with the very same id never share a Session.
+   */
+  readonly sessions = new BackendSessionIndex()
+  private readonly adapter: BackendAdapter
   private readonly nodeId: string
   private readonly root: string
   private readonly now: () => string
@@ -157,8 +115,11 @@ export class DshNodePort implements NodePort {
   /**
    * What the port knows about the Sessions it created, so their events carry the right Project, role and Assignment.
    * The port records a Session before `ensure` runs, because DSH reports its creation while `ensure` is still pending.
+   *
+   * This is the port's own bookkeeping, keyed by the control plane's Session id; the runtime backend Sessions live in
+   * {@link DshNodePort.sessions}, which is keyed by the whole tuple.
    */
-  private readonly sessions = new Map<string, { projectId: string; role: SessionRole; assignmentId?: string }>()
+  private readonly sessionMetadata = new Map<string, { projectId: string; role: SessionRole; assignmentId?: string }>()
   /** The single host subscription the port holds while at least one listener is attached. */
   private disposeEvents?: () => void
   private seq = 0
@@ -166,18 +127,25 @@ export class DshNodePort implements NodePort {
   constructor(options: DshNodePortOptions) {
     if (!options.nodeId) throw new Error('A node id is required')
     if (!options.root) throw new Error('A node root is required')
-    this.host = options.host
+    if (!options.adapter && !options.host) throw new Error('A backend adapter is required')
+    // The DSH host is the older way to name the backend; the adapter is what the port talks to either way.
+    this.adapter = options.adapter ?? new DshBackendAdapter(options.host!)
     this.nodeId = options.nodeId
     this.root = resolve(options.root)
     this.now = options.now ?? (() => new Date().toISOString())
     this.reviewDiff = options.reviewDiff ?? {}
   }
 
+  /** The backend this port drives, and the id that names it inside its node. */
+  get backendId(): string {
+    return this.adapter.backendId
+  }
+
   /**
    * Executes each command at most once per idempotency key, including when a duplicate arrives during the run.
    *
    * A key that already completed resolves at once, while a key still running resolves on the very same Promise, so two
-   * copies of one command cannot reach the host twice. The mapping starts on the next microtask, after `inflight` holds
+   * copies of one command cannot reach the backend twice. The mapping starts on the next microtask, after `inflight` holds
    * the key; only a run that succeeded joins `done`, keeping a failed key retryable. A command that is malformed at
    * runtime is refused before the key is even looked at: a type the union does not cover must never be acknowledged.
    */
@@ -212,22 +180,22 @@ export class DshNodePort implements NodePort {
 
   /** Answers one Session's state for an in-process caller; the HTTP transport asks through `session.inspect` instead. */
   inspect(sessionId: string): Promise<SessionInspection> {
-    return this.host.inspectSession(sessionId)
+    return this.adapter.inspectSession(sessionId)
   }
 
   /**
    * What this node can prove about one delivery, for an in-process caller.
    *
-   * The HTTP transport asks the same question through the `delivery.evidence` command instead. A host that cannot answer
+   * The HTTP transport asks the same question through the `delivery.evidence` command instead. A backend that cannot answer
    * says that the outcome is unknown; it never says the message never arrived.
    */
   async evidence(sessionId: string, deliveryKey: string): Promise<DeliveryEvidence> {
-    const answer = this.host.evidenceSession
+    const answer = this.adapter.evidenceSession
     if (!answer) return { state: 'unknown', reason: 'this node cannot answer a question about a delivery' }
-    return answer.call(this.host, sessionId, deliveryKey)
+    return answer.call(this.adapter, sessionId, deliveryKey)
   }
 
-  /** Runs one command's mapping against the host, once per key until a failed run is retried. */
+  /** Runs one command's mapping against the backend, once per key until a failed run is retried. */
   private async execute(command: NodeCommand): Promise<void> {
     switch (command.type) {
       case 'node.register':
@@ -251,8 +219,8 @@ export class DshNodePort implements NodePort {
         const workspace = this.workspaceOf(command.workspace)
         mkdirSync(workspace, { recursive: true, mode: 0o700 })
         this.workspaces.set(command.project.id, workspace)
-        this.sessions.set(command.sessionId, { projectId: command.project.id, role: 'pm' })
-        await this.host.ensureSession({ sessionId: command.sessionId, workspace, title: command.project.title,
+        this.sessionMetadata.set(command.sessionId, { projectId: command.project.id, role: 'pm' })
+        await this.adapter.ensureSession({ sessionId: command.sessionId, workspace, title: command.project.title,
           role: 'pm', prompt: command.profile.prompt, profile: command.profile, sessionToken: command.sessionToken })
         break
       }
@@ -261,11 +229,11 @@ export class DshNodePort implements NodePort {
         const workspace = this.workspaceOf(command.workspace)
         mkdirSync(workspace, { recursive: true, mode: 0o700 })
         this.workspaces.set(command.projectId, workspace)
-        this.sessions.set(command.sessionId, { projectId: command.projectId, role: 'worker',
+        this.sessionMetadata.set(command.sessionId, { projectId: command.projectId, role: 'worker',
           assignmentId: command.assignmentId })
         // The control plane sends the role prompt here by default and a Ticket's own prompt otherwise; either way it is
         // the Session's first message, so an empty one falls back to the profile's.
-        await this.host.ensureSession({ sessionId: command.sessionId, workspace, title: `Worker ${command.ticketId}`,
+        await this.adapter.ensureSession({ sessionId: command.sessionId, workspace, title: `Worker ${command.ticketId}`,
           role: 'worker', prompt: command.prompt || command.profile.prompt, profile: command.profile,
           sessionToken: command.sessionToken, ticketId: command.ticketId, assignmentId: command.assignmentId })
         break
@@ -275,8 +243,8 @@ export class DshNodePort implements NodePort {
       case 'router.ensure': {
         const workspace = this.workspaceOf(command.workspace)
         mkdirSync(workspace, { recursive: true, mode: 0o700 })
-        this.sessions.set(command.sessionId, { projectId: '', role: 'router' })
-        await this.host.ensureSession({ sessionId: command.sessionId, workspace, title: 'Router',
+        this.sessionMetadata.set(command.sessionId, { projectId: '', role: 'router' })
+        await this.adapter.ensureSession({ sessionId: command.sessionId, workspace, title: 'Router',
           role: 'router', prompt: command.prompt, profile: command.profile, sessionToken: command.sessionToken })
         break
       }
@@ -286,28 +254,32 @@ export class DshNodePort implements NodePort {
       case 'memory_manager.ensure': {
         const workspace = this.workspaceOf(command.workspace)
         mkdirSync(workspace, { recursive: true, mode: 0o700 })
-        this.sessions.set(command.sessionId, { projectId: '', role: 'manager' })
-        await this.host.ensureSession({ sessionId: command.sessionId, workspace, title: 'Memory Manager',
+        this.sessionMetadata.set(command.sessionId, { projectId: '', role: 'manager' })
+        await this.adapter.ensureSession({ sessionId: command.sessionId, workspace, title: 'Memory Manager',
           role: 'manager', prompt: command.prompt, profile: command.profile, sessionToken: command.sessionToken })
         break
       }
 
       case 'session.message':
-        // The host's queue is idempotent per key, and awaiting it is what lets a refused delivery fail the command.
-        await this.host.promptSession(command.sessionId, command.idempotencyKey, command.text, command.sessionToken,
+        // The backend's queue is idempotent per key, and awaiting it is what lets a refused delivery fail the command.
+        await this.adapter.promptSession(command.sessionId, command.idempotencyKey, command.text, command.sessionToken,
           command.inputIds, command.routerModel)
         break
 
       case 'session.cancel':
-        await this.host.cancelSession(command.sessionId, command.reason)
+        await this.adapter.cancelSession(command.sessionId, command.reason)
         break
 
-      // The interrupt ends one turn and leaves the Session alone. The host resolves only after it saw that turn end.
+      // The interrupt ends one turn and leaves the Session alone. The backend resolves only after it saw that turn end.
       case 'session.interrupt': {
-        const interrupt = this.host.interruptSession
-        // A host without the call is an older node: it says so rather than ending a turn by accident.
-        if (!interrupt) throw new NodeCommandError('execution-failed', 'This node cannot interrupt a turn')
-        await interrupt.call(this.host, command.sessionId, {
+        const interrupt = this.adapter.interruptSession
+        // A backend that cannot end a turn is not stopped in its place: the request is refused with its own code, so the
+        // caller learns that the turn is still running instead of finding a Session that no longer exists.
+        if (!interrupt) {
+          throw new NodeCommandError('unsupported-capability',
+            'This backend cannot interrupt a turn: it does not offer "turn-interrupt"')
+        }
+        await interrupt.call(this.adapter, command.sessionId, {
           ...(command.turn === undefined ? {} : { turn: command.turn }),
           ...(command.reason === undefined ? {} : { reason: command.reason }),
         })
@@ -315,22 +287,37 @@ export class DshNodePort implements NodePort {
       }
 
       case 'session.archive':
-        await this.host.archiveSession(command.sessionId)
-        // The host acknowledged only after the archive was durable, so the status is a fact the port itself performed.
+        await this.adapter.archiveSession(command.sessionId)
+        // The backend acknowledged only after the archive was durable, so the status is a fact the port itself performed.
         this.publish({ type: 'session.status', sessionId: command.sessionId, status: 'archived' })
         break
 
       case 'session.inspect': {
-        const inspection = await this.host.inspectSession(command.sessionId, command.routerDetails)
+        const inspection = await this.adapter.inspectSession(command.sessionId, command.routerDetails)
+        // The runtime backend Session is bound to the control Session that runs it, under the whole tuple. The very same
+        // runtime id on another backend or on another node is another Session, and the tuple keeps them apart. The very
+        // same id on this very backend, already running another control Session, is a real conflict: the node refuses it
+        // instead of publishing an inspection that only looks valid.
+        if (inspection.backendSessionId !== undefined) {
+          const key = { nodeId: this.nodeId, backendId: this.adapter.backendId,
+            backendSessionId: inspection.backendSessionId }
+          const owner = this.sessions.controlSessionOf(key)
+          if (owner !== undefined && owner !== command.sessionId) {
+            throw new NodeCommandError('execution-failed',
+              `The backend Session ${key.backendSessionId} of the backend ${key.backendId} on the node ${key.nodeId} `
+              + `already runs the Session ${owner}`)
+          }
+          this.sessions.bind(key, command.sessionId)
+        }
         // The request id echoes the key so the asking transport can match the answer to its request.
         this.publish({ type: 'session.inspected', sessionId: command.sessionId,
           requestId: command.idempotencyKey, inspection })
         break
       }
 
-      // The question about one delivery: the node answers with what it can prove about that exact key in that exact
-      // Session, and the answer names the Session and the exact key again, so the asking side can match the answer to
-      // its own question and to nobody else's.
+      // The question about one delivery: the backend answers with what it can prove about that exact key in that exact
+      // Session, and the answer names the Session and the exact key again, so the asking side can match the answer to its
+      // own question and to nobody else's.
       case 'delivery.evidence': {
         const evidence = await this.evidence(command.sessionId, command.deliveryKey)
         this.publish({ type: 'delivery.evidence', sessionId: command.sessionId,
@@ -339,7 +326,7 @@ export class DshNodePort implements NodePort {
       }
 
       case 'permission.set':
-        this.host.setPermission(command.sessionId, command.permission)
+        this.adapter.setPermission(command.sessionId, command.permission)
         break
 
       // The read-only review of a Project's workspace. The command names the Project, the node reads the workspace it
@@ -367,8 +354,8 @@ export class DshNodePort implements NodePort {
 
   subscribe(listener: (event: NodeEvent) => void): () => void {
     this.listeners.add(listener)
-    // One host subscription serves every listener: the first listener attaches it and the last one detaches it.
-    this.disposeEvents ??= this.host.onEvent(event => { this.publish(event) })
+    // One backend subscription serves every listener: the first listener attaches it and the last one detaches it.
+    this.disposeEvents ??= this.adapter.onEvent(event => { this.publish(event) })
     let subscribed = true
     return () => {
       if (!subscribed) return
@@ -383,7 +370,7 @@ export class DshNodePort implements NodePort {
 
   /** Stamps one event with this node's envelope, then hands it to every listener. */
   private publish(event: DshPortEvent): void {
-    const known = this.sessions.get(event.sessionId)
+    const known = this.sessionMetadata.get(event.sessionId)
     const assignmentId = event.assignmentId ?? known?.assignmentId
     // A cast, because spreading a union widens the discriminated payload; the envelope fields below are what the
     // protocol requires and what the cast restores.
@@ -408,6 +395,6 @@ export class DshNodePort implements NodePort {
 
   /** The node's live status with the liveness a register or heartbeat command asked for. */
   private status(online: boolean): NodeStatus {
-    return { ...this.host.nodeStatus(), nodeId: this.nodeId, online, at: this.now() }
+    return { ...this.adapter.nodeStatus(), nodeId: this.nodeId, online, at: this.now() }
   }
 }

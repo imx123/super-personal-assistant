@@ -189,8 +189,10 @@ export interface LiveStateAssignment {
   readonly assignmentId: string
   readonly ticketId: string
   readonly state: string
-  /** The Session that runs it, when there is one. */
+  /** The Session that runs it, when there is one. The older name of `controlSessionId`, kept for the clients that read it. */
   readonly sessionId?: string
+  /** The control-plane Session that runs it, under the name the domain now gives it. */
+  readonly controlSessionId?: string
   /** The state of the Assignment's own last report; the report's text is not part of it. */
   readonly reportState?: string
   /** The lifecycle generation of the Assignment, as the resolver counts them. */
@@ -517,12 +519,12 @@ export class LiveStateService {
   /** One Assignment: its identity, its own state and the state of its last report. */
   private assignmentFacts(entry: OwnedAssignment, sessionOfAssignment: ReadonlyMap<string, string>): LiveStateAssignment {
     const { ticket, assignment } = entry
-    const sessionId = sessionOfAssignment.get(assignment.id) ?? assignment.sessionId
+    const sessionId = sessionOfAssignment.get(assignment.id) ?? assignment.controlSessionId ?? assignment.sessionId
     return {
       assignmentId: assignment.id,
       ticketId: ticket.id,
       state: assignment.state,
-      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(sessionId === undefined ? {} : { sessionId, controlSessionId: sessionId }),
       ...(assignment.report === undefined ? {} : { reportState: assignment.report.state }),
       epoch: assignmentEpochOf(ticket, assignment.id),
       ...(assignment.startedAt === undefined ? {} : { startedAt: assignment.startedAt }),
