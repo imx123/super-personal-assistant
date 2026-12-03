@@ -1,5 +1,15 @@
 # Superagent 项目交接
 
+## 2026-12-03 控制面 Android 接入合入 next
+
+- `feat/android-worker` 上此前未提交的控制面改动已提交并快进合入 `next`：`0fa11ae`（Android 出站节点、记忆上下行、权限同步、控制台公钥登记，43 个文件、+9084/−171）与 `1c7873c`（验收驱动的 openssl 路径修复）。`next` 比 `origin/next` 领先 5 个提交（含本次交接文档提交），**尚未推送**。
+- 验证：`tsc --noEmit` 通过；8 个相关 spec 的 135 项通过；全量在工作树里 67 项失败，全部落在同环境 `next` 基线的失败集合内。该沙箱禁止派生子进程，所以失败数高于文档记录的 45。
+- openssl 修复：依次使用 `SA_ANDROID_ACCEPTANCE_OPENSSL`、PATH 里的 `openssl`、`%ProgramFiles%/Git/mingw64/bin/openssl.exe`；配置用 `SA_ANDROID_ACCEPTANCE_OPENSSL_CONF` 或 Git 自带的 `openssl.cnf`。已核对四个解析分支（覆盖、PATH、自带、都没有）和本机的解析结果；签证书一步需要 Tailnet 和手机，本轮未运行。
+- 只读审查留下 5 条未处理：SQLite 行的类型断言、`cancelSession` 遇 `androidProcessLost` 静默返回、`reconcileAndroidBoot` 浮动 Promise、`memory-key.tsx` 无 spec、`PHASE4-DECISIONS.zh-CN.md` 与 `ADR-A01.md` 的陈旧引用。
+- Android 工程已独立成仓库 `superagent-android`（首个提交 `754c823`，无远端）。线格式与 ADR 仍在本仓库的 `docs/roadmap/android-native/`。
+- 清理：删除 3 个旧 worktree（`superagent-p4-1`、`33b9f1`、`fabc15`）和 14 个阶段分支：12 个的提交与 `next` 上同标题提交逐行一致，另两个 `phase4/p4-5-migration` 从未有过提交。三个 worktree 里未提交的草稿（P4-5 的早期版本、p5-0 的记忆页重构）随删除消失，无法恢复。`phase5/p5-6` 仍被 worktree `superagent-phase5` 检出，未删。
+- 主检出区原有两项未动：`docs/roadmap/PHASE3_BASELINE.md` 的时间戳假修改、未跟踪的 `docs/P2_AUDIT.zh-CN.md`。
+
 ## 2026-12-03 Android Phase 5B 候选与已审核记忆
 
 - Android「记忆」页支持用户确认声明、复制安装公钥、提交外部观察处置记录。节点服务接管离线队列，重连按原意图 ID 对账与重试。控制台支持登记、撤销公钥并复用原有候选审核。用户全局候选等待人工审核。 [ADR-A03](docs/roadmap/android-native/ADR-A03.md)
