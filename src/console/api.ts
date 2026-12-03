@@ -1610,6 +1610,50 @@ export function runMemoryMaintenance(): Promise<{ run: MemoryMaintenanceRunView 
   return write<{ run: MemoryMaintenanceRunView }>('/v1/console/memory/maintenance/run', {})
 }
 
+/**
+ * One registered confirmation key, as the control plane answers with it.
+ *
+ * It names the node, the installation and the key, and says when each of them happened. The key material itself is not
+ * part of it: the console never shows the public key it sent, and it does not need it to say what happened.
+ */
+export interface MemoryStatementKeyView {
+  nodeId: string
+  installationId: string
+  keyId: string
+  createdAt: string
+  /** When the key was taken away; empty while it is in force. */
+  revokedAt: string
+  /** When the installation was replaced by a newer one; empty while it is the current one. */
+  retiredAt: string
+}
+
+/**
+ * Register the key an Android installation signs its user confirmations with.
+ *
+ * The operator does this and nobody else does: the route is the console's own, and the body carries the three fields the
+ * route knows — the installation, the key id and the public key. The node is named in the path and not in the body, so a
+ * body may never say which node it wants to register for, and nothing else may ride along in it.
+ */
+export function registerMemoryStatementKey(input: { nodeId: string; installationId: string; keyId: string;
+  publicKey: string }): Promise<{ key: MemoryStatementKeyView }> {
+  return write<{ key: MemoryStatementKeyView }>(
+    `/v1/console/nodes/${encodeURIComponent(input.nodeId)}/memory/keys`,
+    { installationId: input.installationId, keyId: input.keyId, publicKey: input.publicKey })
+}
+
+/**
+ * Take the key of one installation away.
+ *
+ * The body carries the installation and the key id only: a revocation finds the key by those two, and it must not carry
+ * the key material to a route that has no use for it.
+ */
+export function revokeMemoryStatementKey(input: { nodeId: string; installationId: string; keyId: string }):
+  Promise<{ key: MemoryStatementKeyView }> {
+  return write<{ key: MemoryStatementKeyView }>(
+    `/v1/console/nodes/${encodeURIComponent(input.nodeId)}/memory/keys/revoke`,
+    { installationId: input.installationId, keyId: input.keyId })
+}
+
 /** One write. */
 export function write<T>(path: string, body: unknown = {}): Promise<T> {
   return request<T>(path, { method: 'POST', body })

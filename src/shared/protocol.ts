@@ -22,6 +22,17 @@ export const NODE_PROTOCOL_VERSION = 1
 export const NODE_CAPABILITY_TURN_INTERRUPT = 'turn-interrupt'
 
 /**
+ * The capability a node advertises when it can answer a question about one Session's own state.
+ *
+ * The capability is what keeps the change backward compatible: a node that does not advertise it is never asked, and the
+ * control plane says plainly that the node cannot answer instead of guessing from an event it may have missed.
+ *
+ * **An inspection grants no right of its own.** It says what one Session is doing on one node; it never moves a Ticket, it
+ * never starts a Worker and it never stands in for the receipt of a Worker that really ended.
+ */
+export const NODE_CAPABILITY_SESSION_INSPECT = 'session-inspect'
+
+/**
  * The failure of a command whose outcome is unknown.
  *
  * A node that never answered may have carried the command out anyway: the receipt is missing, not negative. A refusal
@@ -111,7 +122,13 @@ export interface ReviewDiffResult {
 }
 
 /** The backend that actually runs a Session. */
-export type BackendKind = 'dsh' | 'claude' | 'codex'
+export const BACKEND_KINDS = ['dsh', 'claude', 'codex', 'android'] as const
+export type BackendKind = typeof BACKEND_KINDS[number]
+export const ANDROID_BACKEND_ID = 'android-native'
+
+export function isBackendKind(value: unknown): value is BackendKind {
+  return BACKEND_KINDS.some(kind => kind === value)
+}
 
 /** Lifecycle of one Session as the control plane tracks it. */
 export type SessionStatus = 'starting' | 'idle' | 'running' | 'stopping' | 'stopped' | 'archived' | 'failed'
@@ -170,6 +187,10 @@ export interface SessionRecord {
    * field is optional so records persisted before it existed still load and count as stale.
    */
   nodeGeneration?: string
+  /** The authenticated Android process to which this Worker was dispatched. */
+  androidBootId?: string
+  /** A replacement Android process confirmed that it does not hold this Worker. */
+  androidProcessLost?: true
   /**
    * Generation of the Session's current token, advanced by every refresh.
    *

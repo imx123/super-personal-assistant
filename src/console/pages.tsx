@@ -22,6 +22,7 @@ import {
 } from './api.ts'
 import { Icon } from './icons.tsx'
 import { Markdown } from './markdown.tsx'
+import { MemoryKeyForm, type MemoryKeyNode } from './memory-key.tsx'
 import { modelKey, readPreferences } from './preferences.ts'
 import { ROUTER_ATTACHMENT_BYTES, ROUTER_ATTACHMENT_COUNT, type RouterModel,
   type RouterOptions, type RouterTextAttachment } from '../shared/protocol.ts'
@@ -2780,13 +2781,35 @@ export function NodesPage(props: PageProps): ReactElement {
   const action = useAction(props.refresh)
   const nodes = overview.data?.nodes ?? []
   const last = run.data?.run ?? null
+  // The node whose Android confirmation key is being registered: empty while no form is open.
+  const [keyNodeId, setKeyNodeId] = useState('')
+  const keyNodes: MemoryKeyNode[] = nodes.filter(node => node.backend === 'android').map(node => ({
+    value: node.nodeId,
+    label: node.backend === '' ? node.nodeId : `${node.nodeId}（${node.backend}）`,
+  }))
 
   return (
     <section className="panel padded">
       <h2>执行节点</h2>
       {overview.error ? <p className="empty">{overview.error}</p> : null}
       {!overview.error && nodes.length === 0 ? <p className="empty">暂无节点记录。</p> : null}
-      {nodes.map(node => <NodeCard key={node.nodeId} node={node} />)}
+      {nodes.map(node => <NodeCard key={node.nodeId} node={node}
+        {...(node.backend === 'android' ? { onRegisterKey: () => setKeyNodeId(node.nodeId) } : {})} />)}
+
+      {keyNodeId === ''
+        ? null
+        : <div className="memory-block">
+          <div className="memory-block-head">
+            <h3>登记 Android 安装确认公钥</h3>
+            <span className="memory-tag">操作员的动作</span>
+          </div>
+          <p className="quiet">
+            手机上的确认要由设备自己的私钥签名，控制面得先认得这把公钥。手机复制一段公开 JSON，
+            操作员在这里登记它，或者把已经登记的那一把撤销掉。
+          </p>
+          <MemoryKeyForm key={keyNodeId} nodes={keyNodes} defaultNodeId={keyNodeId}
+            onClose={() => setKeyNodeId('')} />
+        </div>}
 
       <h3>清理残留会话</h3>
       <p className="quiet">
@@ -2843,7 +2866,7 @@ function FindingRow(props: { finding: ReconcileFinding }): ReactElement {
 }
 
 /** One node and its real state. */
-function NodeCard(props: { node: NodeView }): ReactElement {
+function NodeCard(props: { node: NodeView; onRegisterKey?: () => void }): ReactElement {
   const node = props.node
   return (
     <>
@@ -2855,6 +2878,12 @@ function NodeCard(props: { node: NodeView }): ReactElement {
         <div><dt>最后心跳</dt><dd>{stampOf(node.at)}</dd></div>
         <div><dt>能力</dt><dd>{node.capabilities?.length ? node.capabilities.join('、') : '—'}</dd></div>
       </dl>
+      {props.onRegisterKey === undefined
+        ? null
+        : <div className="detail-actions">
+          <button type="button" className="action" onClick={props.onRegisterKey}
+            aria-label={`登记 ${node.nodeId} 的 Android 安装确认公钥`}>登记 Android 公钥</button>
+        </div>}
     </>
   )
 }

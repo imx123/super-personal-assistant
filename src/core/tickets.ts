@@ -431,7 +431,7 @@ export class Tickets extends EnginePart {
    * A late success of an older Assignment never clears the diagnostic or the open stop of a newer one, whose Worker may
    * still run: only a success of that Assignment itself does.
    */
-  private clearStopFacts(ticketId: string, assignmentId: string): void {
+  clearStopFacts(ticketId: string, assignmentId: string): void {
     try {
       this.repo.atomic(() => {
         const ticket = this.repo.tickets.get(ticketId)

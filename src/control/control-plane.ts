@@ -23,13 +23,15 @@ import { MemoryService, type MemoryCandidatePage, type MemoryCandidateView, type
 import { CONTEXT_MEMO_LIMIT, CONTEXT_MEMORY_LIMIT, CONTEXT_TOKEN_BUDGETS, assembleContext, estimateTokens,
   type ContextAssembly, type ContextMemoryItem, type ContextRole } from '../memory/context-assembly.ts'
 import { statedPreferenceOf } from '../memory/stated-preference.ts'
-import { scopeOf, type MemoryCaller, type MemorySourceRecord, type SourceRefInput, type SourceRefKind } from '../memory/memory-scope.ts'
+import { MemoryDownlink, type MemoryBodyOutcome, type MemoryManifestOutcome } from '../memory/memory-downlink.ts'
+import { USER_GLOBAL, nodeScope, projectScope, scopeOf, type MemoryCaller, type MemoryScope, type MemorySourceRecord,
+  type SourceRefInput, type SourceRefKind } from '../memory/memory-scope.ts'
 import { redact } from '../infra/redact.ts'
 import { dataFence } from '../infra/text.ts'
-import { NODE_CAPABILITY_DELIVERY_EVIDENCE, NODE_CAPABILITY_TURN_INTERRUPT, NODE_ERROR_UNSUPPORTED_CAPABILITY, NODE_PROTOCOL_VERSION, NodeRefusalError, NodeUnconfirmedError, PROJECT_GATE_CONDITIONS,
+import { ANDROID_BACKEND_ID, NODE_CAPABILITY_DELIVERY_EVIDENCE, NODE_CAPABILITY_TURN_INTERRUPT, NODE_ERROR_UNSUPPORTED_CAPABILITY, NODE_PROTOCOL_VERSION, NodeRefusalError, NodeUnconfirmedError, PROJECT_GATE_CONDITIONS,
   GUARD_DENIAL_REASON_CODES, NODE_EXCHANGE_PAYLOAD_CONFLICT, NODE_EXCHANGE_PERMISSION_REVOKED, NODE_EXCHANGE_TARGET_NOT_FOUND,
   NODE_EXCHANGE_STALE_GENERATION,
-  isWorkerTerminalStatus,
+  isBackendKind, isWorkerTerminalStatus,
   type ArtifactRef, type BackendKind, type DeliveryEvidence, type GuardDenialReasonCode, type ProjectGateCondition } from '../shared/protocol.ts'
 import type { ConsoleRuntimeSettings, NodeCommand, NodeEvent, NodePort, NodeRegistration, NodeReportConfirmRequest, NodeStatus,
   OperatorStop, ReviewDiffResult, RoleProfile, RouterModel,
@@ -38,6 +40,7 @@ import type { ConsoleRuntimeSettings, NodeCommand, NodeEvent, NodePort, NodeRegi
   WorkerTerminalReceiptRequest, WorkerTerminalStatus } from '../shared/protocol.ts'
 import { issueSessionToken, verifySessionToken, type SessionTokenClaims } from '../shared/session-token.ts'
 import { workspaceDirectory } from '../shared/workspace-path.ts'
+import type { AndroidOutboundPort } from './android-outbound-port.ts'
 import { AuditRecorder, type AuditActor } from './console-audit.ts'
 import { ConsoleStore, type ConsoleAuditRow, type ConsoleEventRow, type FastRouteRow, type ProjectGateRow,
   type ProjectMemoryRow, type RouterHandoffRow, type RouterQueueRow, type StopNoticeRow } from './console-store.ts'
@@ -54,11 +57,13 @@ import { asksForAuthority, asksForIrreversible, FAST_ROUTE_MIN_CONFIDENCE, fastR
   type FastRouteStage, type FastRouteTarget } from './fast-router.ts'
 import { pmReportKey, pmReportMessage, type PmReportFacts } from './pm-report.ts'
 import { NodeBindings, type AssignmentTarget } from './node-bindings.ts'
-import { KNOWN_NODE_BACKENDS } from './node-registry.ts'
 import { SingleNodeDispatch, type NodeDispatch } from './node-dispatch.ts'
 import { InboundReportDedup } from './inbound-report-dedup.ts'
 import { InboundWorkerReceipts, workerTerminalReceiptHash } from './inbound-worker-receipts.ts'
 import { PendingNodeStops } from './pending-stops.ts'
+import { MemoryIngressHub, type MemoryIngressKeyView, type MemoryIngressObservation, type MemoryIngressOutcome } from './memory-ingress.ts'
+import { PermissionSyncHub, type PermissionBatchResult, type PermissionPullResponse,
+  type PermissionSubmission } from './permission-sync.ts'
 import { decideNodeTokenExchange, type NodeTokenExchangeRequest } from './node-token-exchange.ts'
 import { SingleNodeResolver, assignmentEpochOf } from './node-resolver.ts'
 import { ReportCoordinator, CoordinationTargetUnavailableError, notificationStateOf, projectReportKindOf,
@@ -2074,6 +2079,21 @@ export class ControlPlane {
   /** The stops that wait for a node to confirm them. */
   private readonly pendingStops: PendingNodeStops
   /**
+   * The permission sync hub: the place where the permission changes of the devices meet.
+   *
+   * It records what the user decided and hands it to the other devices; it grants nothing and it is not consulted by
+   * the role profiles, by the Mandates or by the tool boundary.
+   */
+  private readonly permissions: PermissionSyncHub
+  /**
+   * The door a device sends its memory candidates through.
+   *
+   * It is the ingress of ADR-A03: the keys the operator registered, the receipts of the intents the devices sent and the
+   * sources those intents registered. It writes candidates through the memory service of this control plane and never
+   * writes a memory of its own.
+   */
+  private readonly ingress: MemoryIngressHub
+  /**
    * The live state: the read-only projection of what this control plane holds right now.
    *
    * It lives in `src/memory/`, so the kernel only hands it the records to read; the scoping and the projection are the
@@ -2098,6 +2118,15 @@ export class ControlPlane {
    * one answer to what may be remembered and one place where a memory is born.
    */
   private readonly memory: MemoryService
+  /**
+   * The downlink of the reviewed memories: the manifest a device reconciles against and the bodies it asks for.
+   *
+   * It lives in `src/memory/`, so the kernel only hands it the scopes a device may read; the projection of the long-term
+   * memory, the order of the pages and the version of the view are the memory module's own work. It reads the memory
+   * table and writes nothing: a memory is written when somebody decides that it is one, and a device that pulls one
+   * changes nothing at all.
+   */
+  private readonly downlink: MemoryDownlink
   /**
    * The retriever: the ranked recall of the long-term memory.
    *
@@ -2276,6 +2305,7 @@ export class ControlPlane {
   private readonly statusWaiters = new Map<string, Set<() => void>>()
   /** Answers expected for an explicit `session.inspect`, keyed by its request id. */
   private readonly pendingInspections = new Map<string, (inspection: SessionInspection) => void>()
+  private readonly reconcilingAndroidBoots = new Map<string, string>()
   /**
    * The review diffs this control plane asked the node for, by request id.
    *
@@ -2377,6 +2407,22 @@ export class ControlPlane {
       const credential = (options.node as { nodeCredential?: string }).nodeCredential
       this.dispatch = options.nodes ?? new SingleNodeDispatch(options.node, options.nodeId, CONTROL_BACKEND,
         () => this.nodes.get(options.nodeId), credential)
+      // The permission sync hub. It lives in the control plane's own file, next to the memory tables and the records the
+      // changes point at, so one snapshot of that file takes the permission state and everything it refers to together.
+      //
+      // The hub reads the facts it needs from this kernel — the Sessions, the targets of the Assignments and the
+      // credentials of the devices — and it is created before anything may change a permission, so a change that names
+      // an object of this control plane is checked against records that are already there.
+      this.permissions = new PermissionSyncHub(this.store, {
+        now: () => this.now(),
+        deviceAuthKey: nodeId => this.dispatch.deviceAuthKey?.(nodeId),
+        session: sessionId => this.sessions.get(sessionId),
+        assignmentTarget: assignmentId => {
+          const target = this.bindings.target(assignmentId)
+          return target === undefined ? undefined : { nodeId: target.nodeId, backendId: target.backendId }
+        },
+        nodeExists: nodeId => this.dispatch.portFor(nodeId) !== undefined,
+      })
       // The trust of the node starts a new generation: this control plane cannot prove that the connection it had before
       // is still there, so it never claims to trust a node it did not register itself.
       this.trustEpoch = this.advanceTrustEpoch(this.nodeGeneration)
@@ -2486,6 +2532,27 @@ export class ControlPlane {
         source: (kind, id) => this.memorySource(kind, id),
       }, error => {
         process.stderr.write(`superagent control-plane memory write failed: ${messageOf(error)}\n`)
+      })
+      // The downlink of the reviewed memories: the other half of the door of ADR-A03. It reads the very table the
+      // service above writes, so a device is handed exactly the memories the review really made — and nothing that
+      // still waits in the queue.
+      this.downlink = new MemoryDownlink(this.store.db)
+      // The door a device sends its memory candidates through. It lives in this control plane's own file, next to the
+      // memory tables it writes into, so one snapshot of that file takes the receipts, the sources and the candidates
+      // together: a receipt may never name a candidate that is not there.
+      //
+      // The hub reads the facts it needs from this kernel — which nodes exist, which of them are Android ones, what a
+      // device may state about a Project and which observation belongs to it — and it writes candidates through the
+      // memory service, so a candidate of a device is reviewed by the very same review every other candidate is.
+      this.ingress = new MemoryIngressHub(this.store, {
+        now: () => this.now(),
+        nodeExists: nodeId => this.dispatch.portFor(nodeId) !== undefined,
+        isAndroidNode: nodeId => this.nodeIsAndroid(nodeId),
+        projectAllows: (nodeId, projectId) => this.nodeMayStateOfProject(nodeId, projectId),
+        externalObservation: (dispositionId, nodeId) => this.observationOf(dispositionId, nodeId),
+        submitCandidate: request => this.memory.submit(request),
+      }, error => {
+        process.stderr.write(`superagent control-plane memory ingress write failed: ${messageOf(error)}\n`)
       })
       // The retriever: the ranked recall of the memories the service holds. It reads the same file and writes nothing; the
       // keyword index beside the memories is created here and kept in step by the triggers of the memory table itself.
@@ -3022,8 +3089,7 @@ export class ControlPlane {
   async registerNode(registration: Partial<Pick<NodeRegistration, 'version' | 'capabilities'>> = {}): Promise<void> {
     // The backend the Router's node really runs: a deployment that configured another one says so here, and the node
     // checks the command's own target against the backend it holds.
-    const backend = (KNOWN_NODE_BACKENDS as readonly string[]).includes(this.dispatch.primaryBackendId)
-      ? this.dispatch.primaryBackendId as BackendKind : 'dsh'
+    const backend = this.backendKindOfNode(this.dispatch.primaryNodeId)
     const value: NodeRegistration = { protocolVersion: NODE_PROTOCOL_VERSION, nodeId: this.options.nodeId, backend,
       version: registration.version ?? this.version, ...(registration.capabilities ? { capabilities: registration.capabilities } : {}) }
     // The Router's binding is checked before the node is touched: a deployment that names another node for the Router is
@@ -3444,15 +3510,15 @@ export class ControlPlane {
       online: true, at: this.now(), capabilities: [] }
   }
 
-  /**
-   * The backend a node runs, as the protocol names a backend.
-   *
-   * A backend id the protocol does not know is read as the DSH backend: the boundary that says "a token of another
-   * backend opens nothing" stays the boundary it always was.
-   */
+  /** Resolve the configured kind; the historical DSH fallback applies to desktop dispatches. */
   private backendKindOfNode(nodeId: string): BackendKind {
     const id = this.dispatch.backendOf(nodeId) ?? this.dispatch.primaryBackendId
-    return (KNOWN_NODE_BACKENDS as readonly string[]).includes(id) ? id as BackendKind : 'dsh'
+    const kind = this.dispatch.backendKindOf?.(nodeId)
+    if (kind === 'android' || id === 'android' || id === ANDROID_BACKEND_ID) {
+      if (kind === 'android' && id === ANDROID_BACKEND_ID) return kind
+      throw new SessionEnsureError(`The node ${nodeId} does not have a configured Android backend identity`)
+    }
+    return kind ?? (isBackendKind(id) ? id : 'dsh')
   }
 
   /** Record one event this kernel synthesized, so subscribers and the polled history see it exactly like a node fact. */
@@ -5910,6 +5976,9 @@ export class ControlPlane {
     if (record.revokedAt) {
       throw new ToolCallError('unauthenticated', 'The Session was revoked; its token opens nothing')
     }
+    if (record.androidProcessLost) {
+      throw new ToolCallError('forbidden', 'The Android Worker was lost and requires a new Assignment')
+    }
     // A Session an operator stopped opens no tool route, and no refresh either: the stop is a fact about the Session,
     // not about one credential. The token may still be valid, but the Session it names is not running.
     if (this.operatorStopRefusal(record)) {
@@ -5930,6 +5999,40 @@ export class ControlPlane {
    */
   nodeOfCredential(presented: string): string | undefined {
     return this.dispatch.nodeOfCredential(presented)
+  }
+
+  /**
+   * Take the permission changes one device sends.
+   *
+   * The device has already proved which device it is: the credential it presented named it, and the hub checks every
+   * change against that name and against the signature the device made with the key derived from its own credential.
+   *
+   * The answer is one result per change, and the changes are independent of one another: one that is refused does not
+   * undo the ones that were accepted before it, and one that is accepted does not hold the others back.
+   */
+  submitPermissionChanges(deviceId: string, submissions: readonly PermissionSubmission[]): PermissionBatchResult {
+    return this.permissions.submit(deviceId, submissions)
+  }
+
+  /**
+   * The permission state one device pulls.
+   *
+   * The pull is the reconciliation: it hands out the whole state, the changes since the cursor of the device and every
+   * open conflict. A conflict is in the answer whatever the cursor is, so an old cursor can never step over one.
+   */
+  pullPermissionState(deviceId: string, after: number, epoch: string, known?: readonly string[]): PermissionPullResponse {
+    return this.permissions.pull(deviceId, after, epoch, known)
+  }
+
+  /**
+   * The outbound transport of one Android node, when this control plane has one.
+   *
+   * The kernel never dials a node: a desktop node is reached and an Android node dials in. The HTTP layer is the only
+   * place where that stream is opened, and this is where it asks the kernel for the transport that holds it. The answer is
+   * nothing at all for a node that is not an Android one.
+   */
+  androidPort(nodeId: string): AndroidOutboundPort | undefined {
+    return this.dispatch.androidPort?.(nodeId)
   }
 
   /**
@@ -5958,6 +6061,11 @@ export class ControlPlane {
     })
     if (!decision.ok) {
       return { ok: false, status: decision.status, code: decision.code, reason: decision.reason }
+    }
+    const record = this.sessions.get(decision.sessionId)
+    if (record === undefined || this.backendKindOf(record) === undefined) {
+      return { ok: false, status: 403, code: NODE_EXCHANGE_PERMISSION_REVOKED,
+        reason: `The Session ${decision.sessionId} does not match a configured Android backend identity` }
     }
     // The credential is replaced and nothing else: the Session keeps its role, its Assignment, its node and its backend.
     const token = this.refreshToolToken(decision.sessionId)
@@ -6263,9 +6371,10 @@ export class ControlPlane {
     if (this.operatorStopRefusal(record)) {
       throw new ToolCallError('forbidden', 'The Session was stopped by an operator; its token cannot be refreshed')
     }
-    record.tokenVersion = (record.tokenVersion ?? 0) + 1
+    const tokenVersion = (record.tokenVersion ?? 0) + 1
+    const token = this.issueToken({ ...record, tokenVersion })
+    record.tokenVersion = tokenVersion
     this.persist(record)
-    const token = this.issueToken(record)
     this.tokens.set(sessionId, token)
     return token
   }
@@ -6837,6 +6946,9 @@ export class ControlPlane {
         this.retryingStops.add(claim)
         try {
           await this.withTicketOperation(stop.ticketId, async () => {
+            const current = this.store.tickets.get(stop.ticketId)
+            if (current?.assignments.at(-1)?.id !== stop.assignmentId ||
+              !this.stopUnconfirmed(current, stop.assignmentId)) return
             const outcome = await this.settleStop(stop.ticketId, stop.assignmentId, cleanups => {
               this.engine.reconfirmStoppedWorkerByOperator(stop.ticketId, stop.assignmentId,
                 { reason: 'the node came back and the stop is confirmed again', cleanups })
@@ -8161,6 +8273,9 @@ export class ControlPlane {
     const assignment = ticket?.assignments.find(item => item.id === assignmentId)
     if (!ticket || !assignment) return undefined
     const sessionId = this.workerSessionFor(assignmentId)
+    if (this.sessions.get(sessionId)?.androidProcessLost) {
+      return `The Android Worker Session ${sessionId} was lost. Retry the Ticket with a new Assignment`
+    }
     if (target && (ticket.id !== target.ticketId || ticket.projectId !== target.projectId)) {
       return `The Worker Session ${sessionId} does not belong to the selected Ticket or Project`
     }
@@ -8439,6 +8554,8 @@ export class ControlPlane {
       : { sessionId, projectId: workspaceId, assignmentId, role: 'worker', nodeId: target.nodeId, workspace: path,
           status: 'starting', toolProfile: WORKER_PROFILE.name, backendSessionId: `fake-${sessionId}`, createdAt: at,
           updatedAt: at }
+    const androidBootId = target.backendId === ANDROID_BACKEND_ID ? this.nodes.get(target.nodeId)?.bootId : undefined
+    if (androidBootId !== undefined) record.androidBootId = androidBootId
     const token = this.issueToken(record)
     this.sessions.set(sessionId, record)
     this.tokens.set(sessionId, token)
@@ -8765,10 +8882,11 @@ export class ControlPlane {
    * A Session this kernel never created has nothing to stop: its Worker never ran, so the stop is confirmed at once.
    */
   async cancelSession(sessionId: string, reason?: string, actor: AuditActor = 'operator'): Promise<void> {
+    const record = this.sessions.get(sessionId)
+    if (record?.androidProcessLost) return
     // The liveness that matters is the liveness of the machine that holds the Session: a live secondary's own stop is not
     // blocked by the primary's state, and a Session of the primary is still refused while the primary is away.
     this.requireNodeOnline(this.nodeOfSession(sessionId))
-    const record = this.sessions.get(sessionId)
     // A Session that was never created has no Worker behind it, so there is nothing to stop.
     if (!record) return
     // The target is resolved before the node is asked: the Session must still be the one this control plane holds, and it
@@ -10834,6 +10952,181 @@ export class ControlPlane {
     return this.memory.decide(request)
   }
 
+  // ─── the door a device sends its memory candidates through ───────────────────────────────────────────────────
+
+  /**
+   * Register the key an installation signs its user confirmations with.
+   *
+   * The operator does this through the console's own route and nobody else does: a device may not name its own key
+   * here, and a key that was never registered signs nothing. The registration is fenced by the node, the installation
+   * and the key id.
+   */
+  registerMemoryStatementKey(nodeId: string, input: { installationId: string; keyId: string; publicKey: string }):
+    { ok: true; key: MemoryIngressKeyView } | { ok: false; code: string; reason: string } {
+    return this.ingress.registerKey(nodeId, input)
+  }
+
+  /**
+   * Take the key of an installation away.
+   *
+   * The key stays in the ledger — the fact that it was there is a fact of this control plane — but it signs nothing any
+   * more, and the statements it signed earlier keep the trust they were given.
+   */
+  revokeMemoryStatementKey(nodeId: string, input: { installationId: string; keyId: string }):
+    { ok: true; key: MemoryIngressKeyView } | { ok: false; code: string; reason: string } {
+    return this.ingress.revokeKey(nodeId, input)
+  }
+
+  /**
+   * One candidate a device sends.
+   *
+   * The device has already proved which device it is: the credential it presented named it, and the hub checks the
+   * evidence of the confirmation against the key the operator registered for that installation. The answer is the least
+   * a device may learn about its own candidate — where it waits, and whether it repeats a fact that is already there.
+   */
+  submitMemoryCandidateFromNode(nodeId: string, body: unknown): MemoryIngressOutcome {
+    const outcome = this.ingress.submit(nodeId, body)
+    if (!outcome.ok) return outcome
+    if (outcome.replayed) return outcome
+    // The trail says that a device offered something and never says what it was: the text of a memory is not written
+    // down a second time, not even in the console's own log.
+    this.audit.record({ actor: 'system', kind: 'memory', action: 'proposed-by-node', targetKind: 'candidate',
+      targetId: outcome.receipt.intentId, detail: `设备 ${nodeId} 提交了一条记忆候选，等待审核。` })
+    return outcome
+  }
+
+  /**
+   * The receipt of one intent of one device.
+   *
+   * An intent of another device is not there, and an intent that was never given is not there either: the answer does
+   * not say which of the two it was.
+   */
+  memoryIntentReceipt(nodeId: string, intentId: string): MemoryIngressOutcome {
+    return this.ingress.receiptOf(nodeId, intentId)
+  }
+
+  // ─── the door a device pulls the reviewed memories through ───────────────────────────────────────────────────
+
+  /**
+   * The manifest of the memories one device may read.
+   *
+   * The device has already proved which device it is: the credential it presented named it, and the control plane
+   * derives the scopes it may read from its own records — the person and the machine it is, and every Project a record
+   * of this control plane still ties it to. The device names no scope and chooses no Project: it asks for the whole
+   * view and gets the page of it that follows the entry it holds.
+   *
+   * **The view is read and checked in one transaction.** The rows, the scopes and the version of the view are one read,
+   * so a memory that was deleted, a Project whose authorization was taken away or a body that changed between two
+   * requests is one answer: the version no longer holds, and the device is told to read the whole manifest again.
+   */
+  memoryManifestForNode(nodeId: string, query: { readonly snapshot?: string; readonly after?: string }):
+    MemoryManifestOutcome {
+    if (!this.nodeIsAndroid(nodeId)) {
+      return { ok: false, code: 'node_not_android',
+        reason: 'Only an Android node may pull the reviewed memories of this control plane here' }
+    }
+    return this.store.atomic(() => {
+      const scopes = this.memoryScopesForNode(nodeId)
+      return this.downlink.manifest(nodeId, scopes, query.snapshot, query.after)
+    })
+  }
+
+  /**
+   * The bodies of the memories one device may read.
+   *
+   * The batch is answered whole or not at all: a body of another scope and a body that is not there are the same
+   * refusal, and neither of them is handed out beside the bodies the device may really have.
+   */
+  memoryBodiesForNode(nodeId: string, input: { readonly snapshot: string; readonly memoryIds: readonly string[] }):
+    MemoryBodyOutcome {
+    if (!this.nodeIsAndroid(nodeId)) {
+      return { ok: false, code: 'node_not_android',
+        reason: 'Only an Android node may pull the reviewed memories of this control plane here' }
+    }
+    return this.store.atomic(() => {
+      const scopes = this.memoryScopesForNode(nodeId)
+      return this.downlink.bodies(nodeId, scopes, input.snapshot, input.memoryIds)
+    })
+  }
+
+  /**
+   * Whether that node is an Android one.
+   *
+   * The downlink is the other half of the door of ADR-A03, and that door belongs to the phones: a desktop node reads the
+   * memory of this control plane through its own tools, and it is not this one.
+   */
+  private nodeIsAndroid(nodeId: string): boolean {
+    return this.dispatch.backendKindOf?.(nodeId) === 'android' || this.dispatch.backendOf(nodeId) === ANDROID_BACKEND_ID
+  }
+
+  /**
+   * The scopes one device may read, as the records of this control plane say.
+   *
+   * The person and the machine the device is are always readable. A Project is readable while a record of this control
+   * plane still ties the device to it — a Session of that Project that really runs on it, or an Assignment of that
+   * Project bound to it — and it stops being readable the moment that record is gone, so a device that lost its work
+   * loses the memories of that Project with it.
+   *
+   * The answer is the server's own: the device never names a scope, and nothing here says whether a Project exists.
+   */
+  private memoryScopesForNode(nodeId: string): MemoryScope[] {
+    const scopes: MemoryScope[] = [USER_GLOBAL, nodeScope(nodeId)]
+    for (const project of this.store.projects.list()) {
+      if (this.nodeMayStateOfProject(nodeId, project.id)) scopes.push(projectScope(project.id))
+    }
+    return scopes
+  }
+
+  /**
+   * Whether a device may state a fact about a Project.
+   *
+   * The answer comes from the authoritative business records and from nothing else: a Session of that Project that
+   * really runs on that device, or an Assignment of that Project bound to it. A device that no record of this control
+   * plane ties to that Project may not speak about it, and the refusal says so.
+   */
+  private nodeMayStateOfProject(nodeId: string, projectId: string): boolean {
+    const project = this.store.projects.get(projectId)
+    if (project === undefined || project.status === 'ended' || project.status === 'archived'
+      || (project.status === 'paused' && project.pauseMode === 'hard')) return false
+    for (const record of this.sessions.values()) {
+      if (record.nodeId !== nodeId || record.projectId !== projectId) continue
+      if (record.revokedAt !== undefined || record.operatorStop !== undefined) continue
+      if (record.status !== 'idle' && record.status !== 'running' && record.status !== 'starting') continue
+      if (record.role === 'pm' && record.sessionId === project.pmSessionId) return true
+      if (record.role !== 'worker') continue
+      if (record.assignmentId === undefined) return true
+      const target = this.resolver.resolveSessionNow(record.sessionId, 'message')
+      if (target.ok && target.handle.binding.nodeId === nodeId) return true
+    }
+    for (const ticket of this.store.tickets.list()) {
+      if (ticket.projectId !== projectId || ticket.ended !== undefined || ticket.archived !== undefined) continue
+      const assignment = latestAssignment(ticket)
+      if (assignment?.state !== 'pending') continue
+      if ([...this.sessions.values()].some(session => session.assignmentId === assignment.id)) continue
+      if (this.bindings.target(assignment.id)?.nodeId === nodeId) return true
+    }
+    return false
+  }
+
+  /**
+   * The observation of one external event, when this control plane holds it and it belongs to that device.
+   *
+   * The disposition records the target at acceptance. A subscription retargeted later does not move its past deliveries.
+   */
+  private observationOf(dispositionId: string, nodeId: string): MemoryIngressObservation | undefined {
+    const disposition = this.externalEvents.dispositionForNode(dispositionId, nodeId)
+    if (disposition === undefined) return undefined
+    return {
+      dispositionId,
+      sourceId: disposition.sourceId,
+      eventType: disposition.eventType,
+      eventId: disposition.eventId,
+      at: disposition.at,
+      status: disposition.status,
+      projectId: disposition.projectId,
+    }
+  }
+
   /**
    * The record a source reference names, when the control plane really holds it.
    *
@@ -10908,6 +11201,11 @@ export class ControlPlane {
         return { at: row.at, authoritative: false, tainted: false, projectId: row.projectId }
       }
       case 'operator_message': {
+        // A statement a device confirmed on the person's behalf: the ingress registered it under its own id, and it
+        // keeps the digest of the words rather than the words themselves. The digest binds the fact to that very text
+        // in that very scope, so the source may not be borrowed to vouch for another text.
+        const statement = this.ingress.sourceRecord(id)
+        if (statement !== undefined) return statement
         // The Router knows the request id it was given; the message itself is stored under the same name with another
         // prefix, so both spellings find the same row. The row is a message the person wrote directly to the Router: an
         // attachment, an observation from outside and the model's own words are not messages of theirs, and nothing but
@@ -11605,11 +11903,13 @@ export class ControlPlane {
     // confirmation is waiting for and does not read the Ticket as a stopped one.
     const pending = ticket.stopPending
     const pendingTarget = pending === undefined ? undefined : this.bindings.target(pending.assignmentId)
+    const status = pmTicketStatus(ticket)
+    const lost = assignment !== undefined && this.sessions.get(this.workerSessionFor(assignment.id))?.androidProcessLost
     return {
       id: ticket.id,
       title: ticket.title,
       ...(ticket.projectId === undefined ? {} : { projectId: ticket.projectId }),
-      status: pmTicketStatus(ticket),
+      status: status === 'running' && lost ? 'failed' : status,
       ...(assignment === undefined ? {} : { assignment: { id: assignment.id, state: assignment.state,
         sessionId: this.workerSessionFor(assignment.id),
         ...(target === undefined ? {} : { nodeId: target.nodeId, backendId: target.backendId }),
@@ -12146,22 +12446,34 @@ export class ControlPlane {
   private issueToken(record: SessionRecord): string {
     // The token names the node and the backend the Session is bound to: a token of another node opens nothing here, so a
     // callback that arrives with the wrong binding never reaches the work it names.
+    const backend = this.backendKindOf(record)
+    if (backend === undefined) {
+      throw new ToolCallError('unauthenticated', 'The Session does not match a configured Android backend identity')
+    }
     return issueSessionToken({ sid: record.sessionId, pid: record.projectId,
       ...(record.assignmentId === undefined ? {} : { aid: record.assignmentId }), role: record.role,
-      backend: this.backendKindOf(record), nodeId: this.nodeOfRecord(record),
+      backend, nodeId: this.nodeOfRecord(record),
       tv: record.tokenVersion ?? 0 }, this.options.secret,
     this.options.sessionTokenTtlSeconds ?? this.options.tokenTtlSeconds ?? 3600)
   }
 
-  /**
-   * The backend a Session runs in, as the protocol names a backend.
-   *
-   * A backend id the protocol does not know is read as the DSH backend: the boundary that says "a token of another
-   * backend opens nothing" stays the boundary it always was.
-   */
-  private backendKindOf(record: SessionRecord): BackendKind {
+  /** Resolve a Session's pinned identity; Android needs both a current enrollment and a matching binding. */
+  private backendKindOf(record: SessionRecord): BackendKind | undefined {
+    const nodeId = this.nodeOfRecord(record)
     const id = this.backendOfRecord(record) ?? this.dispatch.primaryBackendId
-    return (KNOWN_NODE_BACKENDS as readonly string[]).includes(id) ? id as BackendKind : 'dsh'
+    const configuredId = this.dispatch.backendOf(nodeId)
+    const configuredKind = this.dispatch.backendKindOf?.(nodeId)
+    if (configuredKind === 'android' || configuredId === ANDROID_BACKEND_ID || configuredId === 'android'
+      || id === ANDROID_BACKEND_ID || id === 'android') {
+      const pinned = record.assignmentId === undefined ? undefined : this.bindings.target(record.assignmentId)
+      if (configuredKind !== 'android' || id !== ANDROID_BACKEND_ID || configuredId !== ANDROID_BACKEND_ID
+        || record.nodeId !== nodeId || (record.role === 'worker' && pinned?.backendId !== ANDROID_BACKEND_ID)) {
+        return undefined
+      }
+      return configuredKind
+    }
+    if (configuredKind !== undefined && configuredId === id) return configuredKind
+    return isBackendKind(id) ? id : 'dsh'
   }
 
   /**
@@ -12201,6 +12513,9 @@ export class ControlPlane {
     const effective: NodeStatus = configured !== undefined && advertised !== undefined && advertised !== ''
       && advertised !== configured ? { ...status, online: false } : status
     this.nodes.set(status.nodeId, effective)
+    if (effective.online && effective.backend === 'android' && configured === ANDROID_BACKEND_ID && effective.bootId) {
+      this.noteAndroidBoot(effective.nodeId, effective.bootId)
+    }
     if (status.nodeId === this.options.nodeId && effective.online && previous !== undefined && previous.online === false) {
       this.rotateNodeGeneration()
     }
@@ -12222,6 +12537,93 @@ export class ControlPlane {
     if (effective.online) {
       void this.retryPendingStops(status.nodeId)
     }
+  }
+
+  /** Record an authenticated Android run and retry unfinished reconciliation on its next sign of life. */
+  private noteAndroidBoot(nodeId: string, bootId: string): void {
+    const key = KV.control.nodeBoot(nodeId)
+    const known = this.store.get(key)
+    const previousBootId = known?.bootId === bootId ? known.previousBootId : known?.bootId
+    if (known?.bootId !== bootId) {
+      this.store.set(key, { bootId, ...(previousBootId === undefined ? {} : { previousBootId }) })
+    }
+    if (previousBootId === undefined || this.reconcilingAndroidBoots.get(nodeId) === bootId) return
+    this.reconcilingAndroidBoots.set(nodeId, bootId)
+    void this.reconcileAndroidBoot(nodeId, bootId).then(complete => {
+      if (complete && this.nodeRunsBoot(nodeId, bootId)) this.store.set(key, { bootId })
+    }).catch((error: unknown) => {
+      if (!this.closed) process.stderr.write(`superagent Android boot recovery failed: ${redact(messageOf(error))}\n`)
+    }).finally(() => {
+      if (this.reconcilingAndroidBoots.get(nodeId) === bootId) this.reconcilingAndroidBoots.delete(nodeId)
+    })
+  }
+
+  private async reconcileAndroidBoot(nodeId: string, bootId: string): Promise<boolean> {
+    let complete = true
+    for (const record of [...this.sessions.values()]) {
+      if (record.role !== 'worker' || record.assignmentId === undefined || this.nodeOfRecord(record) !== nodeId) continue
+      if (record.androidBootId === bootId) continue
+      if (record.status === 'stopped' || record.status === 'archived' || record.status === 'failed') continue
+      if (!this.nodeRunsBoot(nodeId, bootId)) return false
+      const { sessionId, assignmentId } = record
+      const ticket = this.ticketOfAssignment(assignmentId)
+      if (ticket === undefined || ticket.assignments.at(-1)?.id !== assignmentId) continue
+      const ticketId = ticket.id
+      const previousWorkerBoot = record.androidBootId
+      const lifecycle = this.sessionLifecycleEpoch(sessionId)
+      const epoch = assignmentEpochOf(ticket, assignmentId)
+      const observation = await this.inspectOn(nodeId, sessionId).catch(() => undefined)
+      if (observation === undefined) {
+        complete = false
+        continue
+      }
+      await this.withTicketOperation(ticketId, async () => {
+        const current = this.sessions.get(sessionId)
+        const currentTicket = this.store.tickets.get(ticketId)
+        if (current === undefined || currentTicket === undefined || !this.nodeRunsBoot(nodeId, bootId) ||
+          current.assignmentId !== assignmentId || this.nodeOfRecord(current) !== nodeId ||
+          current.androidBootId !== previousWorkerBoot ||
+          currentTicket.assignments.at(-1)?.id !== assignmentId || this.sessionLifecycleEpoch(sessionId) !== lifecycle ||
+          assignmentEpochOf(currentTicket, assignmentId) !== epoch) return
+        if (current.status === 'stopped' || current.status === 'archived' || current.status === 'failed') return
+        const stopOpen = this.stopUnconfirmed(currentTicket, assignmentId) || current.operatorStop?.state === 'requested'
+        if (observation.found && observation.status !== 'stopped' && observation.status !== 'archived' &&
+          observation.status !== 'failed') {
+          if (!stopOpen) {
+            current.androidBootId = bootId
+            this.adoptInspection(current, observation)
+          }
+          return
+        }
+        if (stopOpen && (!observation.found || observation.status === 'stopped' || observation.status === 'archived')) {
+          this.engine.confirmWorkerStopped(ticketId, assignmentId)
+          this.setStopState(ticketId, { assignmentId, state: 'stopped' })
+          current.status = 'stopped'
+          current.updatedAt = this.now()
+          this.sessionTurns.delete(sessionId)
+          this.stoppingSessions.delete(sessionId)
+          this.confirmOperatorStop(current)
+          this.persist(current)
+          this.pendingStops.clear(ticketId, assignmentId)
+          return
+        }
+        // A resident Worker reports its terminal state through the durable receipt route.
+        if (observation.found || currentTicket.ended || currentTicket.assignments.at(-1)?.state === 'ended') return
+        const reason = `The Worker Session ${sessionId} is gone: the Android process restarted and does not hold it`
+        this.store.atomic(() => {
+          this.assignmentFailed(ticketId, assignmentId, reason)
+          current.androidProcessLost = true
+          this.markFailed(current)
+        })
+        this.sessionTurns.delete(sessionId)
+      })
+    }
+    return complete
+  }
+
+  private nodeRunsBoot(nodeId: string, bootId: string): boolean {
+    const status = this.nodes.get(nodeId)
+    return !this.closed && status?.online === true && status.bootId === bootId
   }
 
   /**
@@ -12488,6 +12890,8 @@ export class ControlPlane {
       // The Router is idle again: the messages that waited behind its turn may go now.
       if (event.sessionId === ROUTER_SESSION_ID && event.status === 'idle') this.scheduleRouterQueue()
     } else if (event.type === 'session.inspected') {
+      // Android read replies are adopted by the caller after it rechecks the live Worker binding.
+      if (this.dispatch.backendOf(event.nodeId) === ANDROID_BACKEND_ID) return
       const inspection = event.inspection
       record.updatedAt = event.at
       if (inspection.backendSessionId !== undefined) record.backendSessionId = inspection.backendSessionId

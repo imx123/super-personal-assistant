@@ -36,6 +36,7 @@ import { decideMemoryCandidate, deleteMemory, disputeMemory, editMemory, message
   type LiveStateNode, type LiveStateSnapshot, type MemoryCandidateView, type MemoryMaintenanceRunView,
   type MemoryRecordView, type MemoryReviewRunView, type MemorySearchHitView, type MemorySearchPage, type Overview,
   type StreamStatus } from './api.ts'
+import { MemoryKeyForm, type MemoryKeyNode } from './memory-key.tsx'
 import { stampOf, useAction, useLoaded, type PageProps } from './pages.tsx'
 
 /** How many of the newest console events the history panel shows. */
@@ -195,7 +196,7 @@ export function MemoryPage(props: PageProps): ReactElement {
         : domain === 'history'
           ? <HistoryLoader revision={props.revision} overview={props.overview}
             onOpenProject={(id) => props.navigate('projects', id)} />
-          : <LongTermMemoryPanel revision={props.revision} refresh={props.refresh}
+          : <LongTermMemoryPanel revision={props.revision} refresh={props.refresh} overview={props.overview}
             onOpenProjects={() => props.navigate('projects')} />}
     </div>
   )
@@ -905,6 +906,8 @@ export function LongTermMemoryPanel(props: {
   revision: number
   /** Read the page's facts again, after an action that left no event behind. */
   refresh: () => void
+  /** The control plane's own facts, as the shell already read them. */
+  overview?: Overview
   onOpenProjects: () => void
 }): ReactElement {
   const queue = useLoaded(() => readMemoryCandidates(), props.revision)
@@ -936,6 +939,8 @@ export function LongTermMemoryPanel(props: {
   const [editing, setEditing] = useState('')
   const [editText, setEditText] = useState('')
   const [deleting, setDeleting] = useState('')
+  // The form for the key an Android installation signs its confirmations with: it is closed until a person opens it.
+  const [keyFormOpen, setKeyFormOpen] = useState(false)
 
   /** One decision about one proposal, and the words that say what it did. */
   const decide = (candidate: MemoryCandidateView, decision: 'approve' | 'reject'): void => {
@@ -1058,6 +1063,19 @@ export function LongTermMemoryPanel(props: {
       ({ value: `node_env|node:${node.nodeId}`, label: `机器：${node.displayName ?? node.nodeId}` })),
   ]
 
+  // The nodes a confirmation key may be registered for: the ones the control plane really holds, and nothing else. The
+  // live state names them best, but it is a read of its own: until it answers, the shell's own facts name them.
+  const liveNodes = live.data?.nodes.rows ?? []
+  const keyNodes: MemoryKeyNode[] = liveNodes.length > 0
+    ? liveNodes.filter(node => node.backends.some(backend => backend.kind === 'android')).map(node => ({
+      value: node.nodeId,
+      label: node.displayName === undefined ? node.nodeId : `${node.displayName}（${node.nodeId}）`,
+    }))
+    : (props.overview?.nodes ?? []).filter(node => node.backend === 'android').map(node => ({
+      value: node.nodeId,
+      label: node.backend === '' ? node.nodeId : `${node.nodeId}（${node.backend}）`,
+    }))
+
   return (
     <LongTermMemoryView
       candidates={queue.data?.rows ?? []}
@@ -1105,6 +1123,9 @@ export function LongTermMemoryPanel(props: {
       onDeleteStart={(memory) => { setDeleting(memory.memoryId); setEditing('') }}
       onDeleteCancel={() => setDeleting('')}
       onDelete={remove}
+      keyFormOpen={keyFormOpen}
+      onKeyFormToggle={() => setKeyFormOpen(open => !open)}
+      keyNodes={keyNodes}
       onOpenProjects={props.onOpenProjects} />
   )
 }
@@ -1175,6 +1196,16 @@ export function LongTermMemoryView(props: {
   deleting: string
   /** Whether the list shows the rows that are not in force as well. */
   includeInactive: boolean
+  /**
+   * Whether the form for the Android confirmation key is open.
+   *
+   * It is closed until a person opens it: the form is a task of its own, and it stays out of the way until then.
+   */
+  keyFormOpen?: boolean
+  /** The person opened or closed that form. */
+  onKeyFormToggle?: () => void
+  /** The nodes a confirmation key may be registered for. */
+  keyNodes?: MemoryKeyNode[]
   onContentChange: (value: string) => void
   onScopeChange: (value: string) => void
   /** The person offered a proposal. */
@@ -1218,6 +1249,8 @@ export function LongTermMemoryView(props: {
   const waiting = props.candidates.filter(candidate => REVIEWABLE_STATES.includes(candidate.status))
   const forHuman = props.candidates.filter(candidate => candidate.status === 'pending_human_confirm')
   const last = props.maintenance[0]
+  // The form for the Android confirmation key: it is offered only when a page opened it, and it is closed until then.
+  const openKeyForm = props.onKeyFormToggle
   return (
     <section id="memory-domain-longterm" className="memory-domain" aria-labelledby="memory-longterm-heading">
       <h2 id="memory-longterm-heading">长期记忆</h2>
@@ -1351,6 +1384,22 @@ export function LongTermMemoryView(props: {
           正文里不能有路径、密钥或提示词；控制面会在写入前检查并拒绝这样的候选。
         </p>
       </div>
+
+      {openKeyForm === undefined
+        ? null
+        : <div className="memory-block">
+          <div className="memory-block-head">
+            <h3>登记 Android 安装确认公钥</h3>
+          </div>
+          <p className="quiet">
+            从手机的记忆页复制公钥 JSON，在这里登记后即可接收该手机确认的记忆候选。
+          </p>
+          {props.keyFormOpen === true
+            ? <MemoryKeyForm nodes={props.keyNodes ?? []} onClose={openKeyForm} />
+            : <div className="detail-actions">
+              <button type="button" className="action" onClick={openKeyForm}>登记 Android 公钥</button>
+            </div>}
+        </div>}
 
       <div className="memory-block">
         <div className="memory-block-head">

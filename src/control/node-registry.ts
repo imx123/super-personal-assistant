@@ -16,37 +16,31 @@
  * that is compromised does not open the others.
  */
 import { randomUUID } from 'node:crypto'
-import { NODE_PROTOCOL_VERSION, type MultiNodeNodeRegistration, type NodeEvent, type NodePort, type NodeStatus } from '../shared/protocol.ts'
+import { ANDROID_BACKEND_ID, NODE_PROTOCOL_VERSION, isBackendKind, type BackendKind, type MultiNodeNodeRegistration,
+  type NodeEvent, type NodePort, type NodeStatus } from '../shared/protocol.ts'
+import { AndroidOutboundPort } from './android-outbound-port.ts'
 import { HttpNodePort } from './http-node.ts'
 import { nodeOfCredential } from './node-credential.ts'
+import { deriveDeviceAuthKey } from './permission-sync.ts'
 import type { NodeDispatch, NodeRegistrationResult } from './node-dispatch.ts'
 import type { NodeLiveSnapshot } from './node-resolver.ts'
-
-/**
- * The backends a node may be configured to run.
- *
- * The list is the protocol's own: a backend id that is not one of these names nothing this control plane could talk to,
- * and a deployment that names one is refused at startup rather than at the first command.
- */
-export const KNOWN_NODE_BACKENDS = ['dsh', 'claude', 'codex'] as const
 
 /** The longest node id and display name a configuration may carry. */
 const MAX_NODE_ID = 64
 const MAX_DISPLAY_NAME = 120
 
+type DesktopBackendKind = Exclude<BackendKind, 'android'>
+
 /**
  * One configured node.
  *
- * It is a fact of the deployment, not of the wire: the url is where the node's HTTP interface listens, the token is that
- * node's own connection secret, and the backend id is the backend inside that node that runs the Sessions.
+ * The token names the node. The backend id names the adapter inside it, and kind is the protocol's category.
  */
-export interface StaticNodeConfig {
+interface NodeConfigBase {
   /** The node's own id; it names the node in every event and every binding. */
   readonly nodeId: string
   /** The name a person reads; it defaults to the node id. */
   readonly displayName: string
-  /** The node's HTTP interface, such as `http://100.64.0.2:4310`. */
-  readonly url: string
   /** This node's own connection token. It is never the control plane's operator token. */
   readonly token: string
   /** The backend inside this node that runs the Sessions. */
@@ -54,6 +48,12 @@ export interface StaticNodeConfig {
   /** Whether this node is the primary one: the node the Router lives on. */
   readonly isPrimary: boolean
 }
+
+export type StaticNodeConfig = NodeConfigBase & (
+  | { readonly kind?: DesktopBackendKind; readonly url: string }
+  | { readonly kind: 'android'; readonly backendId: typeof ANDROID_BACKEND_ID; readonly isPrimary: false;
+      readonly url?: never }
+)
 
 /** The environment variable that carries the static node list. */
 export const NODE_LIST_ENV = 'SUPERAGENT_NODES'
@@ -67,6 +67,36 @@ function fail(message: string): never {
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
+}
+
+function desktopKind(value: unknown): DesktopBackendKind | undefined {
+  return isBackendKind(value) && value !== 'android' ? value : undefined
+}
+
+/** Android's enrollment must stay distinct from every other node, including legacy desktops. */
+function androidIdentityError(nodes: readonly StaticNodeConfig[]): string | undefined {
+  const credentials = new Map<string, StaticNodeConfig>()
+  const owners = new Map<string, StaticNodeConfig>()
+  for (const node of nodes) {
+    if (node.kind === 'android') {
+      if (node.backendId !== ANDROID_BACKEND_ID || node.isPrimary || node.url !== undefined
+        || !NODE_ID.test(node.nodeId) || node.token === '' || node.token !== text(node.token)) {
+        return `the Android node ${node.nodeId} needs an explicit secondary, outbound identity and its own credential`
+      }
+    } else if (node.backendId === ANDROID_BACKEND_ID || node.backendId === 'android') {
+      return `the node ${node.nodeId} must declare kind android for an Android backend`
+    }
+    const sameCredential = credentials.get(node.token)
+    if (sameCredential !== undefined && (node.kind === 'android' || sameCredential.kind === 'android')) {
+      return `the Android connection credential must not be shared by nodes ${sameCredential.nodeId} and ${node.nodeId}`
+    }
+    const sameId = owners.get(node.nodeId)
+    if (sameId !== undefined && (node.kind === 'android' || sameId.kind === 'android')) {
+      return `the Android node id ${node.nodeId} is used twice`
+    }
+    credentials.set(node.token, node)
+    owners.set(node.nodeId, node)
+  }
 }
 
 /**
@@ -101,33 +131,48 @@ export function parseNodeList(raw: string): StaticNodeConfig[] {
     if (!NODE_ID.test(nodeId)) fail(`the node id ${JSON.stringify(nodeId)} is not a usable name`)
     if (seen.has(nodeId)) fail(`the node id ${nodeId} is used twice`)
     seen.add(nodeId)
-    const url = text(value.url)
+    const kind = text(value.kind)
+    const token = text(value.token)
+    if (token === '') fail(`the node ${nodeId} has no connection token of its own`)
+    const displayName = text(value.displayName) || nodeId
+    if (displayName.length > MAX_DISPLAY_NAME) fail(`the display name of the node ${nodeId} is too long`)
+    const backendId = text(value.backendId)
+    const isPrimary = value.isPrimary === true
+    if (kind === 'android') {
+      if (backendId !== ANDROID_BACKEND_ID || isPrimary || value.url !== undefined) {
+        fail(`the Android node ${nodeId} must be secondary and specify backendId ${ANDROID_BACKEND_ID} without a url`)
+      }
+      nodes.push({ nodeId, displayName, token, kind, backendId, isPrimary })
+      continue
+    }
+    const explicitKind = desktopKind(kind)
+    if (value.kind !== undefined && explicitKind === undefined) fail(`the node ${nodeId} names the unknown kind ${kind}`)
+    const legacyBackendId = backendId || explicitKind || 'dsh'
+    if (desktopKind(legacyBackendId) === undefined) fail(`the node ${nodeId} names the unknown backend ${legacyBackendId}`)
+    if (explicitKind !== undefined && explicitKind !== legacyBackendId) {
+      fail(`the node ${nodeId} has incompatible kind ${explicitKind} and backendId ${legacyBackendId}`)
+    }
     let parsedUrl: URL
     try {
-      parsedUrl = new URL(url)
+      parsedUrl = new URL(text(value.url))
     } catch {
       fail(`the node ${nodeId} has no usable url`)
     }
     if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
       fail(`the node ${nodeId} must be reached over http or https`)
     }
-    const token = text(value.token)
-    if (token === '') fail(`the node ${nodeId} has no connection token of its own`)
-    const backendId = text(value.backendId) || 'dsh'
-    if (!(KNOWN_NODE_BACKENDS as readonly string[]).includes(backendId)) {
-      fail(`the node ${nodeId} names the unknown backend ${backendId}`)
-    }
-    const displayName = text(value.displayName) || nodeId
-    if (displayName.length > MAX_DISPLAY_NAME) fail(`the display name of the node ${nodeId} is too long`)
     nodes.push({
       nodeId,
       displayName,
       url: parsedUrl.origin,
       token,
-      backendId,
-      isPrimary: value.isPrimary === true,
+      backendId: legacyBackendId,
+      isPrimary,
+      ...(explicitKind === undefined ? {} : { kind: explicitKind }),
     })
   }
+  const identityError = androidIdentityError(nodes)
+  if (identityError !== undefined) fail(identityError)
   const primaries = nodes.filter(node => node.isPrimary)
   if (primaries.length === 0) fail('no node is marked as the primary one')
   if (primaries.length > 1) {
@@ -250,12 +295,14 @@ export class NodeRegistry implements NodeDispatch {
 
   constructor(private readonly options: NodeRegistryOptions) {
     if (options.nodes.length === 0) throw new Error('A node registry needs at least one node')
+    const identityError = androidIdentityError(options.nodes)
+    if (identityError !== undefined) throw new Error(identityError)
     const primaries = options.nodes.filter(node => node.isPrimary)
     if (primaries.length !== 1) throw new Error('A node registry needs exactly one primary node')
     for (const config of options.nodes) {
       const port = options.createPort
         ? options.createPort(config)
-        : new HttpNodePort({ url: config.url, token: config.token, nodeId: config.nodeId })
+        : this.defaultPort(config)
       this.entries.set(config.nodeId, {
         config,
         port,
@@ -263,6 +310,33 @@ export class NodeRegistry implements NodeDispatch {
         cursor: { bootId: '', lastSeq: 0 },
       })
     }
+  }
+
+  private defaultPort(config: StaticNodeConfig): NodePort {
+    if (config.kind === 'android') {
+      // An Android node is not reached: it dials in. The transport is therefore the one that holds the stream the phone
+      // opens, and it is told the registration up front so that every stream starts by saying who this control plane is.
+      const port = new AndroidOutboundPort({ nodeId: config.nodeId, backendId: config.backendId })
+      port.setRegistration({
+        protocolVersion: NODE_PROTOCOL_VERSION,
+        nodeId: config.nodeId,
+        backend: 'android',
+        version: this.options.version ?? '0',
+      })
+      return port
+    }
+    return new HttpNodePort({ url: config.url, token: config.token, nodeId: config.nodeId })
+  }
+
+  /**
+   * The outbound transport of one Android node, when this registry holds one.
+   *
+   * The answer is nothing at all for every other node: a desktop node is reached, not dialled in, and it has no stream of
+   * its own to open.
+   */
+  androidPort(nodeId: string): AndroidOutboundPort | undefined {
+    const port = this.entries.get(nodeId)?.port
+    return port instanceof AndroidOutboundPort ? port : undefined
   }
 
   /** The primary node: the one the Router lives on. */
@@ -285,6 +359,11 @@ export class NodeRegistry implements NodeDispatch {
   /** The backend inside one node, when this registry holds that node. */
   backendOf(nodeId: string): string | undefined {
     return this.entries.get(nodeId)?.config.backendId
+  }
+
+  backendKindOf(nodeId: string): BackendKind | undefined {
+    const config = this.entries.get(nodeId)?.config
+    return config?.kind ?? desktopKind(config?.backendId)
   }
 
   /** The node of a given id, when this registry holds it. */
@@ -340,7 +419,7 @@ export class NodeRegistry implements NodeDispatch {
         ...(status?.at === undefined ? {} : { lastSeenAt: status.at }),
         backends: [{
           backendId: entry.config.backendId,
-          kind: status?.backend ?? entry.config.backendId,
+          kind: status?.backend ?? entry.config.kind ?? entry.config.backendId,
           available: status?.online === true,
           capabilities: {
             turnInterrupt: capabilities.includes('turn-interrupt'),
@@ -395,6 +474,18 @@ export class NodeRegistry implements NodeDispatch {
       // fresh; the events themselves are not invented.
       entry.port.onGap = () => { void this.register(entry.config.nodeId) }
     }
+    if (entry.port instanceof AndroidOutboundPort) {
+      // The phone holds the stream, so its opening is its own doing and needs no registration from here: the transport
+      // greets every new stream by itself. What the owner must hear is the other end of it — the phone is gone until it
+      // dials in again, and only that phone is marked offline.
+      entry.port.onDisconnect = () => {
+        const offline = this.entries.get(entry.config.nodeId)
+        if (offline !== undefined && offline.status !== undefined) {
+          offline.status = { ...offline.status, online: false }
+        }
+        this.options.onDisconnect?.(entry.config.nodeId)
+      }
+    }
     const unsubscribe = entry.port.subscribe(event => {
       // A replayed event is the very same event: it is not announced twice.
       if (this.noteEvent(entry.config.nodeId, event)) return
@@ -437,11 +528,30 @@ export class NodeRegistry implements NodeDispatch {
     // another machine must not move this node's cursor — the numbers of two nodes are told apart by the node they belong
     // to — and it must not be announced as this node's fact.
     if (event.nodeId !== '' && event.nodeId !== nodeId) return true
+    const androidNode = entry.config.kind === 'android'
+    if (androidNode && (event.nodeId !== nodeId || !Number.isSafeInteger(event.seq) || event.seq < 1
+      || (event.type !== 'node.status' && entry.status?.online !== true))) return true
     if (event.type === 'node.status') {
       // The status must be about the node it arrived on: a node that names another machine is not a fact about this one,
       // and the entry of that other machine is not touched by it. Such a status is not forwarded either — the owner would
       // read it as a fact about the node it really belongs to.
       if (event.status.nodeId !== nodeId) return true
+      const status = event.status
+      const androidStatus = status.backend === 'android' || status.backendId === ANDROID_BACKEND_ID
+        || status.backendId === 'android'
+      if ((androidStatus || androidNode) && !(androidNode && status.backend === 'android'
+        && status.backendId === ANDROID_BACKEND_ID && text(status.bootId) !== '')) {
+        entry.lastError = `The node ${nodeId} reported an invalid Android backend identity`
+        if (entry.status?.online === true) {
+          entry.status = { ...entry.status, online: false }
+          this.options.onDisconnect?.(nodeId)
+        }
+        return true
+      }
+      if (androidNode) {
+        if (status.bootId === entry.cursor.bootId && event.seq <= entry.cursor.lastSeq) return true
+        if (status.online) entry.lastError = ''
+      }
       entry.status = event.status
       const advertised = event.status.backendId
       if (advertised !== undefined && advertised !== '' && advertised !== entry.config.backendId) {
@@ -472,6 +582,18 @@ export class NodeRegistry implements NodeDispatch {
   }
 
   /**
+   * The key one node signs its permission changes with.
+   *
+   * It is derived from that node's own credential, so every node signs with a key of its own and one node's key never
+   * signs for another. The key is not written down and never leaves this process.
+   */
+  deviceAuthKey(nodeId: string): Buffer | undefined {
+    const entry = this.entries.get(nodeId)
+    if (entry === undefined) return undefined
+    return deriveDeviceAuthKey(entry.config.token)
+  }
+
+  /**
    * Register one node with it.
    *
    * The answer says whether the node answered. The node is recorded as offline when it did not, and the reason is kept:
@@ -484,12 +606,17 @@ export class NodeRegistry implements NodeDispatch {
   async register(nodeId: string, registration?: MultiNodeNodeRegistration): Promise<NodeRegistrationResult> {
     const entry = this.entries.get(nodeId)
     if (entry === undefined) return { ok: false, reason: `This control plane has no node ${nodeId}` }
+    const backend = this.backendKindOf(nodeId) ?? 'dsh'
+    if (registration !== undefined && (backend === 'android' || registration.backend === 'android')
+      && (registration.backend !== backend || registration.nodeId !== nodeId)) {
+      return { ok: false, reason: `The registration does not match the Android identity of ${nodeId}` }
+    }
     // The registration the kernel made is kept, so a registration the registry makes on its own repeats it: the node is
     // told the same version and the same capabilities every time.
     if (registration !== undefined) entry.registration = registration
     const status: NodeStatus = {
       nodeId,
-      backend: entry.config.backendId as NodeStatus['backend'],
+      backend,
       version: entry.registration?.version ?? this.options.version ?? '0',
       online: true,
       at: this.now(),
@@ -500,6 +627,16 @@ export class NodeRegistry implements NodeDispatch {
       nodeId,
       backend: status.backend,
       version: status.version,
+    }
+    if (entry.port instanceof AndroidOutboundPort) {
+      // An Android node is not asked: it dials in, and the transport greets every new stream with the registration on
+      // its own. What is left to say here is whether the phone is there at all, and the answer is the phone's own stream
+      // rather than a command that nobody asked for.
+      entry.port.setRegistration(value)
+      if (!entry.port.connected) {
+        return { ok: false, reason: `The Android node ${nodeId} has no open command stream` }
+      }
+      return { ok: true }
     }
     // Every attempt has its own key: a node executes a repeated key at most once, so a repeated key would be
     // acknowledged without the node ever seeing the command. The key is fresh for every attempt and carries no clock,
@@ -599,6 +736,11 @@ export class NodeRegistry implements NodeDispatch {
       this.retryTimer = undefined
     }
     this.detachAll()
+    // A phone that is still holding a stream is told the stream is over, and every command that was still open ends as
+    // unknown: the shutdown does not wait for a phone that may never answer.
+    for (const entry of this.all()) {
+      if (entry.port instanceof AndroidOutboundPort) entry.port.close()
+    }
     this.listeners.clear()
   }
 }

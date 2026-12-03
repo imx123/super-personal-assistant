@@ -675,6 +675,11 @@ export class Engine {
   noteStopFailure(ticketId: string, assignmentId: string, error: string): void {
     this.repo.atomic(() => { this.tickets.noteStopFailure(ticketId, assignmentId, error) })
   }
+
+  /** Record a confirmed stop while preserving the operator's stop on the Ticket. */
+  confirmWorkerStopped(ticketId: string, assignmentId: string): void {
+    this.tickets.clearStopFacts(ticketId, assignmentId)
+  }
   /**
    * A Project PM accepts the result a Worker reported: the Ticket ends as `completed` and its Worker stops.
    *

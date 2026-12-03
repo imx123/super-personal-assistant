@@ -5,7 +5,7 @@
  * types are gone, so the node checks the shape it was promised instead of executing a half-formed command. These checks
  * only prove a command is well formed; the port and its host stay the authority on whether it applies to them.
  */
-import { NODE_PROTOCOL_VERSION, type NodeCommand } from '../shared/protocol.ts'
+import { BACKEND_KINDS, NODE_PROTOCOL_VERSION, isBackendKind, type NodeCommand } from '../shared/protocol.ts'
 
 /**
  * Why a node refused a command.
@@ -33,8 +33,6 @@ export class NodeCommandError extends Error {
     this.name = 'NodeCommandError'
   }
 }
-
-const BACKENDS: ReadonlySet<string> = new Set(['dsh', 'claude', 'codex'])
 
 /** Validates one command's envelope and the fields its `type` requires, and reports the refusal a node would give. */
 export function validateNodeCommand(value: unknown): NodeCommand {
@@ -271,8 +269,8 @@ function booleanField(fields: Record<string, unknown>, name: string, path: strin
 
 function backendField(fields: Record<string, unknown>, name: string, path: string): void {
   const value = fields[name]
-  if (typeof value !== 'string' || !BACKENDS.has(value)) {
-    invalid(`${fieldPath(path, name)} must be one of ${[...BACKENDS].join(', ')}`)
+  if (!isBackendKind(value)) {
+    invalid(`${fieldPath(path, name)} must be one of ${BACKEND_KINDS.join(', ')}`)
   }
 }
 

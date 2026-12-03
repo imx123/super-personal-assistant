@@ -6,6 +6,8 @@ import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { PmReportFacts } from './control/pm-report.ts'
 import type { ReportCallRecord } from './control/report-call.ts'
+import type { PermissionChangeRecord, PermissionConflict, PermissionConvergenceState, PermissionDeviceState,
+  PermissionLedgerEntry, PermissionLogEntry, PermissionScopeState } from './control/permission-sync.ts'
 import type { SettingsSave } from './policy.ts'
 import type { SessionRecord } from './shared/protocol.ts'
 import type { Retry } from './sources/github.ts'
@@ -57,13 +59,47 @@ export const KV = {
      */
     nodeTrust: record<{ generation: string; epoch: number }>('control/node-trust'),
     /**
+     * The run of a node, by node id.
+     *
+     * A node that restarts counts its events from 1 again and loses every Session it held in memory, so the id of its
+     * process is what tells a restart from a lost network. It is kept per node and outlives a restart of this control
+     * plane, so a node that restarted while this control plane was down is still told apart from one that only lost its
+     * connection.
+     */
+    nodeBoot: family<{ bootId: string; previousBootId?: string }, [nodeId: string]>('control/node-boot:'),
+    /**
      * The lifecycle generation of a managed Session, by Session id.
      *
      * It advances when the Session's life was ended and a person started it again. A refresh of the Session's credential
      * does not advance it, and neither does an ensure that found the Session missing after the node came back: a new
      * token is a new credential, not a new life.
      */
-    sessionEpoch: family<number, [sessionId: string]>('control/session-epoch:') },
+    sessionEpoch: family<number, [sessionId: string]>('control/session-epoch:'),
+    /**
+     * The permission sync domain: the changes the devices made, the ledger of the ones that were accepted, the
+     * convergence state of every permission object, the open conflicts, the cursor of every device and the log the
+     * distribution is read from.
+     *
+     * They live in the control plane's own file, next to the records they point at, so one snapshot of that file takes
+     * the permission state and everything it refers to together.
+     */
+    permission: {
+      /** The change records themselves, by their own id. */
+      change: family<PermissionChangeRecord, [changeId: string]>('control/permission-change:'),
+      /** Signed changes waiting for a causal predecessor. The signature itself is discarded. */
+      pending: family<PermissionChangeRecord, [changeId: string]>('control/permission-pending:'),
+      /** The ledger of the accepted changes: what a change id was answered with, and by which device. */
+      ledger: family<PermissionLedgerEntry, [changeId: string]>('control/permission-ledger:'),
+      /** The convergence state of one permission object, by the key of the object. */
+      scope: family<PermissionScopeState, [scopeKey: string]>('control/permission-scope:'),
+      /** The conflict that is open on one permission object, by the key of the object. */
+      conflict: family<PermissionConflict, [scopeKey: string]>('control/permission-conflict:'),
+      /** The cursor of one device: its epoch, its numbering and how far it has seen. */
+      device: family<PermissionDeviceState, [deviceId: string]>('control/permission-device:'),
+      /** The converged version of the whole permission domain. */
+      convergence: record<PermissionConvergenceState>('control/permission-convergence'),
+      /** The log the distribution is read from, by the version it was written at. */
+      log: family<PermissionLogEntry, [revision: number]>('control/permission-log:') } },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

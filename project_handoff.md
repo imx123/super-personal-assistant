@@ -1,5 +1,34 @@
 # Superagent 项目交接
 
+## 2026-12-03 Android Phase 5B 候选与已审核记忆
+
+- Android「记忆」页支持用户确认声明、复制安装公钥、提交外部观察处置记录。节点服务接管离线队列，重连按原意图 ID 对账与重试。控制台支持登记、撤销公钥并复用原有候选审核。用户全局候选等待人工审核。 [ADR-A03](docs/roadmap/android-native/ADR-A03.md)
+- 控制面按节点和当前 Project 授权提供版本一致的分页清单与正文批次。Android 增量拉取已审核记忆，按完整清单在同一 SQLite 事务更新正文和 FTS5 索引。同步后清单中缺失的内容从本机数据和索引删除。「已审核记忆」支持中文关键词离线检索。 [控制面下行](src/memory/memory-downlink.ts)
+- TypeScript 类型检查、构建与 13 个文件的 325 项定向测试通过。浏览器通过实际控制台验证公钥登记和撤销。Android 主机共 476 项通过，包含真实控制面本机 HTTPS 联调、候选回执丢失后恢复、人工审核、增量拉取、实际 FTS5 离线检索和删除后的对账。调试 APK v2 签名通过。真机上的 Keystore、实际网络和 Android 界面待验。Phase 4 定时器与服务自动重建的两项真机验收继续推后。
+
+## 2026-12-03 Android Phase 5
+
+- 根据用户安排，Android 系统定时器实际触发和进程被回收后系统自动重建节点服务的真机验收推后。r5 和 USB 驱动保留供后续取证。 [Phase 4 恢复证据](docs/roadmap/android-native/PHASE4-DECISIONS.zh-CN.md#2026-12-03-真机恢复驱动的主机复验)
+- Phase 5 A 的控制面同步枢纽已接入本地控制面。独立设备凭据加验签用于提交，支持按原 change ID 重提、部分批次确认、权限分叉保守态、安装纪元回退阻断和按游标拉取。权限变更和幂等账与业务记录同在 `control.sqlite`。 [协议交接](docs/roadmap/android-native/ADR-A02.md#92-2026-12-03-控制面同步接口) · [实现](src/control/permission-sync.ts)
+- `npm run typecheck` 及 9 个相关文件的 91 项主机测试通过。手机和桌面使用模拟设备身份经真实本机 HTTP 各提交一次，验证往返分发、回复丢失后的幂等、冲突及 SQLite 重启恢复。另跑类文档门禁时，`DshNodePort` 和 `DeploymentError` 的既有 JSDoc 问题在委派副本复现。 [权限同步用例](tests/permission-sync.spec.ts)
+- Android 原生节点服务已接入权限同步客户端。可信 UI 对控制面会话的新增操作记录当时的因果基准，重连按原 ID 和设备序提交。拉取进度独立于提交回执，客户端只对本机拥有的目标会话应用可验证的收紧或撤权。53 项权限同步 JVM 用例与 352 项既有 JVM 用例通过，另有 1 项真实 Kotlin／TypeScript 本机 HTTPS 联调通过。调试 APK v2 签名通过。
+- 本机会话同步仍缺可信持久的 Task／Session 绑定。桌面正式客户端、用户确认冲突、轮询之外的在线推送、历史缺口里的撤权事实及 D4 导出恢复仍待接入。 r5 的两项真机验证继续推后。
+- 用户已批准专用节点接收记忆候选。节点身份与用户确认凭据分别核验，后续复用现有审核。 [ADR-A03](docs/roadmap/android-native/ADR-A03.md)
+- Phase 5B 的控制面候选入口已接入。操作员登记安装级 P-256 公钥，Android 节点用独立连接凭据提交。声明覆盖设备、安装、意图、正文和 Scope，沿用既有人工审核。来源、候选与回执在 `control.sqlite` 同一事务落库。已送达的外部观察按原始目标核对，历史归属缺失时拒绝接收。删除正式记忆时清除内容和指纹关联，并关闭原传输 ID。 [实现](src/control/memory-ingress.ts) · [控制面协议](docs/roadmap/android-native/ADR-A03.md#控制面接口)
+- 候选专用入口落地时，类型检查与 12 个文件的 313 项主机回归通过。独立 JVM P-256 签名经控制面本机 HTTP 通过登记、篡改拒绝、按原意图重投和旧安装验证。后续原生接线和下行的结果见上节。
+
+## 2026-12-02 Android Worker 本地分支交接
+
+当前 Android 开发分支是 `feat/android-worker`，手机端在独立 Gradle 工程中运行。原生节点经出站连接注册 `android`，支持派工、回合中断、归档、报告以及重连接续和停止对账。TypeScript 类型检查及 61 项定向回归通过。Android 验收包已签名，主机端 Kotlin 回归 345 项和本机 TLS 六步联调通过。 [Phase 4 验收记录](docs/roadmap/android-native/PHASE4-DECISIONS.zh-CN.md)
+
+手机使用移动数据和 Tailscale 即可发起隔离验收。真实手机网络、长时锁屏、Doze、系统回收、服务限额以及真实模型按验收记录取证。 [无 USB 验收](tooling/android-native/TAILNET-ACCEPTANCE.zh-CN.md)
+
+12 月 3 日在一加真机验证验收页截图、通知权限和停止后原地开启新一轮。USB 回环和最终 r4 的移动数据经 Tailscale 均跑完六步。r4 调试包的验收、节点连接与权限页面可以截图。以后测试包优先保证测试方便、可重复和结果可分享。 [Android 验收记录](docs/roadmap/android-native/PHASE4-DECISIONS.zh-CN.md)
+
+后续已接入原生定时触发，补齐重复认领、规则版本变更和进程中断后的本地状态处理。真机恢复驱动已准备，双进程主机回放通过。下一轮真机验证集中在定时任务触发和原生服务的进程重建。 [P4 交接记录](docs/roadmap/android-native/PHASE4-DECISIONS.zh-CN.md)
+
+恢复驱动已通过六种模拟 ADB 路径，并验证主机能在未观察到新进程时提前结束。下一次装机可从独立 r5 验收包和 USB 恢复驱动重新开始。 [真机恢复复验记录](docs/roadmap/android-native/PHASE4-DECISIONS.zh-CN.md#2026-12-03-真机恢复驱动的主机复验)
+
 更新于 2026-11-19。交付分支为 `next`，单节点 P5-Gate 已签收，受测代码为 `2f9ee4a`。本轮文档整理基于该版本。 [P5-Gate 验收与证据](docs/roadmap/PHASE3_5_EXECUTION_LOG.md#p5-gate)
 
 ## 1. 当前状态

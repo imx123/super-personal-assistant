@@ -14,8 +14,10 @@
  * always did: one node, one transport, the Router on it.
  */
 import { randomUUID } from 'node:crypto'
-import type { MultiNodeNodeRegistration, NodeEvent, NodePort, NodeStatus } from '../shared/protocol.ts'
+import type { BackendKind, MultiNodeNodeRegistration, NodeEvent, NodePort, NodeStatus } from '../shared/protocol.ts'
+import type { AndroidOutboundPort } from './android-outbound-port.ts'
 import { nodeOfCredential } from './node-credential.ts'
+import { deriveDeviceAuthKey } from './permission-sync.ts'
 import type { NodeLiveSnapshot } from './node-resolver.ts'
 
 /**
@@ -46,6 +48,8 @@ export interface NodeDispatch {
   portFor(nodeId: string): NodePort | undefined
   /** The backend inside one node, when this control plane has that node. */
   backendOf(nodeId: string): string | undefined
+  /** The protocol kind of the backend, independent of its id. Legacy dispatches can omit this. */
+  backendKindOf?(nodeId: string): BackendKind | undefined
   /** Whether one node may be reached right now. */
   isOnline(nodeId: string): boolean
   /** The live facts of every node, as the resolver and the Router read them. */
@@ -66,6 +70,25 @@ export interface NodeDispatch {
    * open. The answer is the node's id or nothing at all: a credential is never revealed, not even to its own node.
    */
   nodeOfCredential(presented: string): string | undefined
+  /**
+   * The key a device signs its permission changes with, when this control plane holds that device.
+   *
+   * It is derived from the device's own connection credential under a label of its own, so the secret that opens the
+   * channel and the key that signs a change are two things and not one. The key never leaves this process, and it is
+   * never written down: the permission sync hub checks a signature with it and drops the signature again.
+   *
+   * The answer is nothing at all for a device this control plane does not hold, and for a control plane without a
+   * credential for that device.
+   */
+  deviceAuthKey?(nodeId: string): Buffer | undefined
+  /**
+   * The outbound transport of one Android node, when this control plane has one.
+   *
+   * An Android node dials in, so its stream and its answers are opened over HTTP and not by the kernel. The dispatch is
+   * where the kernel's own door ends and that door begins; the answer is nothing at all for a control plane without an
+   * Android node, and for a node that is not one.
+   */
+  androidPort?(nodeId: string): AndroidOutboundPort | undefined
 }
 
 /**
@@ -153,5 +176,17 @@ export class SingleNodeDispatch implements NodeDispatch {
   nodeOfCredential(presented: string): string | undefined {
     if (this.credential === undefined || this.credential === '') return undefined
     return nodeOfCredential([{ nodeId: this.primaryNodeId, token: this.credential }], presented)
+  }
+
+  /**
+   * The key this node signs its permission changes with.
+   *
+   * It comes from the node's own credential, so a node that has none may not sign anything, and the key of one node
+   * never opens the door of another.
+   */
+  deviceAuthKey(nodeId: string): Buffer | undefined {
+    if (nodeId !== this.primaryNodeId) return undefined
+    if (this.credential === undefined || this.credential === '') return undefined
+    return deriveDeviceAuthKey(this.credential)
   }
 }

@@ -1835,6 +1835,10 @@ export class MemoryService {
         this.deleteWhere('long_term_memories', 'memory_id', memoryIds)
         this.deleteWhere('memory_candidates', 'candidate_id', candidateIds)
 
+        // The ingress record loses the source, content digest, scope and original receipt. Its opaque transport id
+        // still rejects late packets of that submission. A new user intent may propose the same words again.
+        this.clearIngressRows(scopeType, scopeId, fingerprint)
+
         // The ledger of what a turn carried: a snapshot that still holds the deleted body may not go out again.
         const withdrawn = this.withdrawInjectionSnapshots(memoryIds, candidateIds, now)
         return {
@@ -1897,6 +1901,23 @@ export class MemoryService {
     const row = this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) as
       { name: string } | undefined
     return row !== undefined
+  }
+
+  /** Erase the content association and retain only the device and closed transport id. */
+  private clearIngressRows(scopeType: string, scopeId: string, fingerprint: string): void {
+    if (this.holdsTable('memory_ingress_sources')) {
+      this.db.prepare('DELETE FROM memory_ingress_sources WHERE scope_type = ? AND scope_id = ? AND content_fingerprint = ?')
+        .run(scopeType, scopeId, fingerprint)
+    }
+    if (this.holdsTable('memory_ingress_intents')) {
+      this.db.prepare(`
+        UPDATE memory_ingress_intents
+        SET installation_id = '', key_id = '', digest = '', scope_type = '', scope_id = '',
+          content_fingerprint = '', status = '', duplicate = 0, created_at = ''
+        WHERE scope_type = ? AND scope_id = ? AND content_fingerprint = ?
+      `)
+        .run(scopeType, scopeId, fingerprint)
+    }
   }
 
   /**

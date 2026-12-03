@@ -396,6 +396,19 @@ export async function startControlPlane(options: ControlPlaneStartOptions = {}):
   // The nodes of the deployment. A static node list is the whole truth when it is given; the older single-node
   // configuration stays exactly as it was, and a deployment that names neither has the in-process fake node.
   const configured = configuredNodes(env)
+  // A phone's own credential and the operator's credential must never be the same secret. One secret that opens two doors
+  // is two powers and not one: a phone that held the operator's secret would hold the console's power as well, and the
+  // console's secret would open a phone's stream. The refusal is here, at startup, so a deployment never runs with it.
+  const viewerToken = env.SUPERAGENT_CONTROL_VIEWER_TOKEN
+  for (const node of configured.nodes) {
+    if (node.kind !== 'android') continue
+    if (node.token === token) {
+      throw new Error('The Android connection credential must differ from the control-plane API token')
+    }
+    if (viewerToken !== undefined && viewerToken !== '' && node.token === viewerToken) {
+      throw new Error('The Android connection credential must differ from the read-only viewer token')
+    }
+  }
   // The registry is built before the kernel, and the kernel's own facts are read through a holder: a node that
   // reconnects is a fact the kernel owns, and the registry only reports it.
   const holder: { control?: ControlPlane; registry?: NodeRegistry } = {}

@@ -7,6 +7,7 @@ import { EVENT_HISTORY_KINDS, EVENT_HISTORY_LIMIT, EventHistoryQueryError,
   type EventHistoryKind, type EventHistoryPage, type EventHistoryQuery } from '../memory/event-history.ts'
 import { MEMORY_MANAGER_LIST_LIMIT } from '../memory/memory-manager.ts'
 import { MEMORY_LIST_LIMIT, type MemoryDecisionKind, type MemoryRefusalCode } from '../memory/memory-service.ts'
+import { MEMORY_BODY_BATCH_LIMIT, MEMORY_ID_LIMIT, MEMORY_SNAPSHOT_LIMIT } from '../memory/memory-downlink.ts'
 import { MEMORY_SEARCH_LIMIT } from '../memory/retriever.ts'
 import { SOURCE_REF_KINDS, sourceRefKindOf, type SourceRefInput, type SourceRefKind } from '../memory/memory-scope.ts'
 import { packagePath } from '../infra/paths.ts'
@@ -16,6 +17,8 @@ import { ROUTER_ATTACHMENT_BYTES, ROUTER_ATTACHMENT_COUNT, WORKER_REPORT_STATES,
 import { SessionTokenError } from '../shared/session-token.ts'
 import { DeploymentError, type DeploymentScope, type DeploymentSettings } from '../shared/deployment.ts'
 import { CONSOLE_BUNDLE, CONSOLE_CSP, ConsoleAssets } from './console-assets.ts'
+import type { AndroidCommandStream } from './android-outbound-port.ts'
+import { MAX_PERMISSION_CHANGES, PermissionSyncError, type PermissionPullResponse } from './permission-sync.ts'
 import { ControlPlane, EVENT_REPLAY_LIMIT, OperatorError, ProjectScopeViolationError, SessionEnsureError, ToolCallError,
   type ToolCallErrorCode } from './control-plane.ts'
 import { ScheduleError, describeScheduleRule, parseScheduleRule, type SchedulePlan } from './scheduler.ts'
@@ -217,6 +220,52 @@ function memoryDecision(value: unknown): MemoryDecisionKind {
     return value
   }
   throw new HttpError(400, 'The decision must be approve, reject, merge, conflict or supersede')
+}
+
+/**
+ * The fields one body may carry, and nothing else.
+ *
+ * A body that carries a field this route does not know is refused rather than read: a request may not smuggle a role, a
+ * trust or a payload of its own making past a route that was written for one thing.
+ */
+function exactFields(body: Record<string, unknown>, fields: readonly string[]): void {
+  for (const key of Object.keys(body)) {
+    if (!fields.includes(key)) throw new HttpError(400, 'The body carries an unexpected field')
+  }
+}
+
+/**
+ * The status a refused ingress is answered with.
+ *
+ * A refusal that says the thing is not there is a 404, a refusal that says the caller may not do it is a 403, and a
+ * refusal that says the very same intent was already used for something else is a conflict. The refusals that say
+ * "this does not prove that it is yours" are the same for every case, so an answer never says whether the source of
+ * another device exists.
+ */
+function memoryIngressStatus(code: string): number {
+  if (code === 'intent_closed') return 410
+  if (code === 'node_unknown' || code === 'node_not_android' || code === 'key_unknown' || code === 'intent_not_found') {
+    return 404
+  }
+  if (code === 'key_conflict' || code === 'key_revoked' || code === 'installation_retired' || code === 'intent_conflict') {
+    return 409
+  }
+  if (code === 'signature_invalid' || code === 'scope_not_permitted' || code === 'source_not_owned') return 403
+  if (code === 'invalid_request' || code === 'submit_refused') return 400
+  return 500
+}
+
+/**
+ * The status a refused downlink request is answered with.
+ *
+ * A view that changed is a conflict: the device may read the whole manifest again and start its round over. A memory
+ * that is not there is a 404, and a request this door will not carry out as it was written is a 400. None of the three
+ * says anything about the memories the device may not read.
+ */
+function memoryDownlinkStatus(code: string): number {
+  if (code === 'snapshot_changed') return 409
+  if (code === 'memory_not_found' || code === 'node_not_android') return 404
+  return 400
 }
 
 /**
@@ -638,6 +687,53 @@ export class ControlPlaneServer {
       if (url.pathname === '/v1/nodes/receipts') return await this.handleNodeTerminalReceipt(req, res)
 
       const method = req.method ?? 'GET'
+      // The two doors of the Android outbound channel. An Android node dials in: it holds the stream of its commands open
+      // and posts its answers back. Both doors are recognised here — **before** the operator's check — and both are opened
+      // by the node's *own* connection credential and by nothing else, so the phone never has to hold an operator's secret
+      // and the operator's token never opens a phone's stream.
+      const androidCommands = /^\/v1\/nodes\/([^/]+)\/commands$/.exec(url.pathname)
+      if (method === 'GET' && androidCommands) {
+        return this.androidCommandStream(req, res, url, decodeURIComponent(androidCommands[1]!))
+      }
+      const androidObservations = /^\/v1\/nodes\/([^/]+)\/observations$/.exec(url.pathname)
+      if (method === 'POST' && androidObservations) {
+        return await this.androidObservations(req, res, decodeURIComponent(androidObservations[1]!))
+      }
+      // The two doors of the permission sync hub. A device changes a permission with its own connection credential and
+      // reads the state of the other devices with the same one: the operator's token, the viewer's token and a Session
+      // token open neither, and one device's credential opens neither for another device.
+      const permissionChanges = /^\/v1\/nodes\/([^/]+)\/permissions\/changes$/.exec(url.pathname)
+      if (method === 'POST' && permissionChanges) {
+        return await this.handlePermissionChanges(req, res, decodeURIComponent(permissionChanges[1]!))
+      }
+      const permissionState = /^\/v1\/nodes\/([^/]+)\/permissions$/.exec(url.pathname)
+      if (method === 'GET' && permissionState) {
+        return this.handlePermissionState(req, res, url, decodeURIComponent(permissionState[1]!))
+      }
+      // The door a device sends its memory candidates through, and the door it asks about an intent of its own with.
+      // Both are opened by the node's *own* connection credential and by nothing else: the operator's console token, the
+      // viewer's token and a Session token open neither, and one device's credential opens another device's door and
+      // not this one.
+      const memoryCandidates = /^\/v1\/nodes\/([^/]+)\/memory\/candidates$/.exec(url.pathname)
+      if (method === 'POST' && memoryCandidates) {
+        return await this.handleNodeMemoryCandidate(req, res, decodeURIComponent(memoryCandidates[1]!))
+      }
+      const memoryIntent = /^\/v1\/nodes\/([^/]+)\/memory\/candidates\/([^/]+)$/.exec(url.pathname)
+      if (method === 'GET' && memoryIntent) {
+        return this.handleNodeMemoryIntent(req, res, decodeURIComponent(memoryIntent[1]!),
+          decodeURIComponent(memoryIntent[2]!))
+      }
+      // The door a device pulls the reviewed memories through: the manifest it reconciles against, and the bodies it
+      // asks for. Both are opened by the node's *own* connection credential and by nothing else, exactly like the door
+      // its candidates travel up through.
+      const memoryManifest = /^\/v1\/nodes\/([^/]+)\/memory\/manifest$/.exec(url.pathname)
+      if (method === 'GET' && memoryManifest) {
+        return this.handleNodeMemoryManifest(req, res, url, decodeURIComponent(memoryManifest[1]!))
+      }
+      const memoryBodies = /^\/v1\/nodes\/([^/]+)\/memory\/bodies$/.exec(url.pathname)
+      if (method === 'POST' && memoryBodies) {
+        return await this.handleNodeMemoryBodies(req, res, decodeURIComponent(memoryBodies[1]!))
+      }
       // Authentication runs before routing, so a route added below can never forget the check. A viewer passes only for
       // the reads further down — every one of them is a `GET` — and every write is refused right here.
       this.authenticate(req.headers.authorization, method, url.pathname.startsWith('/v1/console/deployment/'))
@@ -945,6 +1041,33 @@ export class ControlPlaneServer {
       const candidate = result.candidate
       if (candidate === undefined) return json(res, 201, { duplicate: true })
       return json(res, 201, { candidate, duplicate: result.duplicate })
+    }
+
+    // The key an installation signs its user confirmations with. The operator registers it here and takes it away
+    // again; a device may not name its own key here, and a key that was never registered signs nothing. The route is
+    // the console's own, so the operator's token opens it and the read-only token does not.
+    const memoryKeyRoute = /^\/v1\/console\/nodes\/([^/]+)\/memory\/keys$/.exec(path)
+    if (method === 'POST' && memoryKeyRoute !== null) {
+      const body = await readJson(req)
+      exactFields(body, ['installationId', 'keyId', 'publicKey'])
+      const result = this.control.registerMemoryStatementKey(decodeURIComponent(memoryKeyRoute[1]!), {
+        installationId: text(body.installationId),
+        keyId: text(body.keyId),
+        publicKey: text(body.publicKey),
+      })
+      if (!result.ok) return json(res, memoryIngressStatus(result.code), { code: result.code, error: result.reason })
+      return json(res, 200, { key: result.key })
+    }
+    const memoryKeyRevoke = /^\/v1\/console\/nodes\/([^/]+)\/memory\/keys\/revoke$/.exec(path)
+    if (method === 'POST' && memoryKeyRevoke !== null) {
+      const body = await readJson(req)
+      exactFields(body, ['installationId', 'keyId'])
+      const result = this.control.revokeMemoryStatementKey(decodeURIComponent(memoryKeyRevoke[1]!), {
+        installationId: text(body.installationId),
+        keyId: text(body.keyId),
+      })
+      if (!result.ok) return json(res, memoryIngressStatus(result.code), { code: result.code, error: result.reason })
+      return json(res, 200, { key: result.key })
     }
 
     // One decision about one proposal. It names the version it was made on, so a decision about a proposal that changed
@@ -1645,6 +1768,332 @@ export class ControlPlaneServer {
     }
     res.once('close', cleanup)
     res.once('error', cleanup)
+  }
+
+  /**
+   * The stream of commands one Android node holds open.
+   *
+   * The phone is the client here: it opened this stream and it keeps it, and the control plane writes the commands down
+   * it. The response carries the identity of the connection in `X-Superagent-Connection-Id` — a fresh one for every
+   * stream — and the phone names that identity again when it answers, so an answer of a stream that has been replaced
+   * cannot be mistaken for an answer of the one that carries the work.
+   *
+   * **The cursor says nothing about what ran.** `Last-Event-ID` names the last command the phone *saw*, and a command
+   * that was seen is not a command that was carried out: only the phone's own answer says that. A cursor of another run of
+   * this control plane is therefore refused with a gap and a place to go on, and the phone opens a new stream and is
+   * greeted again.
+   */
+  private androidCommandStream(req: IncomingMessage, res: ServerResponse, url: URL, nodeId: string): void {
+    // The credential is checked first: a request that carries none is told so before it learns anything about the nodes
+    // of this control plane.
+    this.nodeOwner(req, nodeId)
+    const port = this.control.androidPort(nodeId)
+    if (port === undefined) throw new HttpError(404, 'This node has no Android outbound transport')
+    const header = req.headers['last-event-id']
+    const cursor = url.searchParams.get('Last-Event-ID') ?? url.searchParams.get('last-event-id')
+      ?? (Array.isArray(header) ? header[0] : header)
+    const gap = port.checkCursor(cursor)
+    if (!gap.ok) {
+      return json(res, gap.status, {
+        error: gap.error,
+        code: gap.code,
+        ...(gap.resumeFrom === undefined ? {} : { resumeFrom: gap.resumeFrom }),
+      })
+    }
+    const connectionId = randomUUID()
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform',
+      'x-accel-buffering': 'no', 'x-content-type-options': 'nosniff', 'x-superagent-connection-id': connectionId })
+    res.flushHeaders()
+
+    /**
+     * Write one frame to the phone, and close the stream when the socket cannot keep up.
+     *
+     * Node says whether the socket took the frame: a write that comes back false means the frame sits in a buffer that is
+     * already over the high-water mark. A phone that reads drains that buffer and the stream carries on; a phone that
+     * stopped reading would grow it without bound, and the frames of a stream nobody reads are worth nothing. So the stream
+     * is closed when the socket refuses a frame it has already refused: the close listener below releases the lease, and the
+     * node is offline until it dials in again.
+     */
+    let backedUp = false
+    res.on('drain', () => { backedUp = false })
+    const write = (chunk: string): void => {
+      if (this.closed || res.writableEnded || res.destroyed) return
+      let flushed = false
+      try {
+        flushed = res.write(chunk)
+      } catch {
+        // A broken socket must not fail the call that produced the frame; the close listener cleans up.
+        res.destroy()
+        return
+      }
+      if (flushed) {
+        backedUp = false
+        return
+      }
+      if (backedUp) {
+        res.destroy()
+        return
+      }
+      backedUp = true
+    }
+    const stream: AndroidCommandStream = {
+      write,
+      end: (): void => {
+        if (res.writableEnded || res.destroyed) return
+        try {
+          res.end()
+        } catch {
+          // An already-broken socket needs no ending.
+        }
+      },
+    }
+
+    // The cleanup is registered before the stream is opened: opening writes the greeting at once, and a stream that
+    // fails there must still release its lease.
+    const keepalive = setInterval(() => { write(': keepalive\n\n') }, this.keepaliveMs)
+    keepalive.unref()
+    let cleaned = false
+    const cleanup = (): void => {
+      if (cleaned) return
+      cleaned = true
+      clearInterval(keepalive)
+      this.streams.delete(res)
+      // The stream of a node that is no longer the active one does not close the one that replaced it.
+      port.closeStream(connectionId)
+    }
+    res.once('close', cleanup)
+    res.once('error', cleanup)
+    this.streams.add(res)
+
+    // The transport takes the stream: it greets the phone, and it takes the place of the stream it replaces.
+    port.openStream(connectionId, stream)
+  }
+
+  /**
+   * One observation of an Android node: the answer to a command, or a fact of the protocol.
+   *
+   * The observation names the connection it belongs to, and the connection is checked again once the body was read: a
+   * stream that was replaced while the body was coming in owns the work now, and the answer of the old stream must not
+   * touch it.
+   *
+   * **Nothing is applied that is not exactly one fact.** An answer that names no command, or a second answer that does
+   * not agree with the first, is refused; a body of another shape is refused. The facts themselves are the ones the
+   * protocol knows, and a fact that names another machine never reaches the kernel.
+   */
+  private async androidObservations(req: IncomingMessage, res: ServerResponse, nodeId: string): Promise<void> {
+    this.nodeOwner(req, nodeId)
+    const port = this.control.androidPort(nodeId)
+    if (port === undefined) throw new HttpError(404, 'This node has no Android outbound transport')
+    const header = req.headers['x-superagent-connection-id']
+    const connectionId = Array.isArray(header) ? header[0] : header
+    if (typeof connectionId !== 'string' || connectionId === '') {
+      throw new HttpError(400, 'The observation must name the connection it belongs to')
+    }
+    const body = await readJson(req)
+    const answer = port.observe(connectionId, body)
+    if (!answer.ok) {
+      return json(res, answer.status, {
+        error: answer.error,
+        code: answer.code,
+        ...(answer.resumeFrom === undefined ? {} : { resumeFrom: answer.resumeFrom }),
+      })
+    }
+    res.writeHead(204, { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+    res.end()
+  }
+
+  /**
+   * The node an observation, a stream of the Android channel or a permission change belongs to.
+   *
+   * The request carries the node's *own* connection credential, and nothing else opens these doors. The operator's token
+   * is refused here even though it is a valid credential of this control plane: one secret that opens two doors is two
+   * powers and not one, and a phone that holds the operator's secret would hold the console's power as well. Another
+   * node's credential opens that node's own stream and not this one.
+   */
+  private nodeOwner(req: IncomingMessage, nodeId: string): void {
+    const credential = bearer(req.headers.authorization)
+    if (tokenMatches(req.headers.authorization, this.token)
+      || (this.viewerToken !== undefined && tokenMatches(req.headers.authorization, this.viewerToken))) {
+      throw new HttpError(401, 'A node connection credential is required')
+    }
+    const owner = this.control.nodeOfCredential(credential)
+    if (owner === undefined) throw new HttpError(401, 'A node connection credential is required')
+    if (owner !== nodeId) throw new HttpError(403, 'This credential belongs to another node')
+  }
+
+  /**
+   * The permission changes one device sends.
+   *
+   * The door is opened by the device's own connection credential and by nothing else: the operator's console token, the
+   * viewer's token and a Session token are refused here, and one device's credential does not open another device's
+   * door.
+   *
+   * The answer is one result per change. A change that is refused does not undo the changes that were accepted before
+   * it, and a change that is accepted does not hold the others back — a batch is confirmed part by part.
+   */
+  private async handlePermissionChanges(req: IncomingMessage, res: ServerResponse, nodeId: string): Promise<void> {
+    if ((req.method ?? 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed')
+    this.nodeOwner(req, nodeId)
+    const body = await readJson(req)
+    const changes = body.changes
+    if (!Array.isArray(changes) || Object.keys(body).length !== 1) {
+      throw new HttpError(400, 'The request must carry only a list of changes')
+    }
+    if (changes.length > MAX_PERMISSION_CHANGES) {
+      throw new HttpError(413, `A batch may carry at most ${MAX_PERMISSION_CHANGES} changes`)
+    }
+    const submissions = changes.map(entry => {
+      const carried = typeof entry === 'object' && entry !== null && !Array.isArray(entry)
+        ? entry as Record<string, unknown> : {}
+      return Object.keys(carried).every(key => key === 'record' || key === 'signature')
+        ? { record: carried.record, signature: carried.signature }
+        : { record: undefined, signature: undefined }
+    })
+    const answer = this.control.submitPermissionChanges(nodeId, submissions)
+    return json(res, 200, answer)
+  }
+
+  /**
+   * The permission state one device pulls.
+   *
+   * The pull is the reconciliation a device does after it comes back: it hands out the whole state of the control
+   * plane, the changes since the cursor of the device and every conflict that is open. A conflict is in the answer
+   * whatever the cursor is, so an old cursor can never step over one.
+   */
+  private handlePermissionState(req: IncomingMessage, res: ServerResponse, url: URL, nodeId: string): void {
+    this.nodeOwner(req, nodeId)
+    const after = cursor(url.searchParams.get('after'), 'after')
+    const epoch = url.searchParams.get('epoch') ?? ''
+    const known = url.searchParams.getAll('changeId')
+    if (known.length > MAX_PERMISSION_CHANGES) throw new HttpError(400, 'Too many change ids')
+    let answer: PermissionPullResponse
+    try {
+      answer = this.control.pullPermissionState(nodeId, after, epoch, known)
+    } catch (error) {
+      // The hub refuses a device that comes back with an epoch it used before: that is an old backup, and it may not
+      // pull the state of the control plane under an epoch that is gone.
+      if (error instanceof PermissionSyncError) return json(res, error.status, { error: error.message, code: error.code })
+      throw error
+    }
+    return json(res, 200, answer)
+  }
+
+  /**
+   * One candidate a device sends.
+   *
+   * The door is opened by the node's *own* connection credential and by nothing else: the operator's console token, the
+   * viewer's token and a Session token are refused here, and one device's credential opens another device's door and
+   * not this one.
+   *
+   * The answer is the least a device may learn about its own candidate: where it waits, and whether it repeats a fact
+   * that is already in the queue. It never carries the text of the candidate, its sources, or the intent of any other
+   * device.
+   */
+  private async handleNodeMemoryCandidate(req: IncomingMessage, res: ServerResponse, nodeId: string): Promise<void> {
+    this.nodeOwner(req, nodeId)
+    const body = await readJson(req)
+    const outcome = this.control.submitMemoryCandidateFromNode(nodeId, body)
+    if (!outcome.ok) return json(res, memoryIngressStatus(outcome.code), { code: outcome.code, error: outcome.reason })
+    return json(res, outcome.replayed ? 200 : 201, outcome.receipt)
+  }
+
+  /**
+   * The receipt of one intent of one device.
+   *
+   * An intent of another device is not there and an intent that was never given is not there either: the answer does
+   * not say which of the two it was, and it never carries the text of a candidate.
+   */
+  private handleNodeMemoryIntent(req: IncomingMessage, res: ServerResponse, nodeId: string, intentId: string): void {
+    this.nodeOwner(req, nodeId)
+    const outcome = this.control.memoryIntentReceipt(nodeId, intentId)
+    if (!outcome.ok) throw new HttpError(404, 'There is no such intent')
+    return json(res, 200, outcome.receipt)
+  }
+
+  /**
+   * The manifest of the memories one device may read.
+   *
+   * The door is opened by the device's *own* connection credential and by nothing else: the operator's console token,
+   * the viewer's token and a Session token are refused here, and one device's credential opens another device's door and
+   * not this one.
+   *
+   * **The query is closed.** The version of the view and the entry the page continues after travel together, and nothing
+   * else may travel with them: a device may not name a scope, a Project or a page of its own making here.
+   */
+  private handleNodeMemoryManifest(req: IncomingMessage, res: ServerResponse, url: URL, nodeId: string): void {
+    this.nodeOwner(req, nodeId)
+    for (const key of url.searchParams.keys()) {
+      if (key !== 'snapshot' && key !== 'after') {
+        return json(res, 400, { code: 'invalid_request',
+          error: 'The query carries a parameter this route does not know' })
+      }
+    }
+    const snapshot = url.searchParams.get('snapshot')
+    const after = url.searchParams.get('after')
+    if (url.searchParams.getAll('snapshot').length > 1 || url.searchParams.getAll('after').length > 1) {
+      return json(res, 400, { code: 'invalid_request', error: 'The manifest cursor and snapshot take one value each' })
+    }
+    if ((snapshot !== null && snapshot === '') || (after !== null && after === '')) {
+      return json(res, 400, { code: 'invalid_request',
+        error: 'The page of the manifest names the view it belongs to' })
+    }
+    if ((snapshot !== null && snapshot.length > MEMORY_SNAPSHOT_LIMIT)
+      || (after !== null && after.length > MEMORY_ID_LIMIT)) {
+      return json(res, 400, { code: 'invalid_request',
+        error: 'The page of the manifest names a view that is too long' })
+    }
+    const outcome = this.control.memoryManifestForNode(nodeId, {
+      ...(snapshot === null ? {} : { snapshot }),
+      ...(after === null ? {} : { after }),
+    })
+    if (!outcome.ok) {
+      return json(res, memoryDownlinkStatus(outcome.code), { code: outcome.code, error: outcome.reason })
+    }
+    return json(res, 200, outcome.page)
+  }
+
+  /**
+   * The bodies of the memories one device may read.
+   *
+   * The door is opened by the device's *own* connection credential and by nothing else. The body is closed: it carries
+   * the version of the view the bodies belong to and the ids it wants, and nothing else — a device may not smuggle a
+   * scope, an order or a payload of its own making past a route that was written for one thing.
+   *
+   * **The batch is answered whole or not at all.** A body the device may not read is refused the same way as a body that
+   * is not there, and neither of them is handed out beside the bodies it may really have.
+   */
+  private async handleNodeMemoryBodies(req: IncomingMessage, res: ServerResponse, nodeId: string): Promise<void> {
+    this.nodeOwner(req, nodeId)
+    const body = await readJson(req)
+    for (const key of Object.keys(body)) {
+      if (key !== 'snapshot' && key !== 'memoryIds') {
+        return json(res, 400, { code: 'invalid_request',
+          error: 'The body carries a field this route does not know' })
+      }
+    }
+    const snapshot = body.snapshot
+    if (typeof snapshot !== 'string' || snapshot === '' || snapshot.length > MEMORY_SNAPSHOT_LIMIT) {
+      return json(res, 400, { code: 'invalid_request',
+        error: 'The request must name the view the bodies belong to' })
+    }
+    const ids = body.memoryIds
+    if (!Array.isArray(ids)) {
+      return json(res, 400, { code: 'invalid_request', error: 'The request must name the memories it wants' })
+    }
+    if (ids.length > MEMORY_BODY_BATCH_LIMIT) {
+      return json(res, 400, { code: 'invalid_request',
+        error: `A batch may carry at most ${MEMORY_BODY_BATCH_LIMIT} memory ids` })
+    }
+    for (const id of ids) {
+      if (typeof id !== 'string' || id === '' || id.length > MEMORY_ID_LIMIT) {
+        return json(res, 400, { code: 'invalid_request', error: 'A memory id is a short name of its own' })
+      }
+    }
+    const outcome = this.control.memoryBodiesForNode(nodeId, { snapshot, memoryIds: ids as string[] })
+    if (!outcome.ok) {
+      return json(res, memoryDownlinkStatus(outcome.code), { code: outcome.code, error: outcome.reason })
+    }
+    return json(res, 200, outcome.batch)
   }
 
   /**

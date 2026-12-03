@@ -134,6 +134,9 @@ export function decideNodeTokenExchange(authenticatedNodeId: string, request: No
   if (record.revokedAt) {
     return refuse(403, 'PERMISSION_REVOKED', `The Session ${request.controlSessionId} was revoked`)
   }
+  if (record.androidProcessLost) {
+    return refuse(403, 'PERMISSION_REVOKED', `The Android Worker ${request.controlSessionId} was lost`)
+  }
   if (record.operatorStop !== undefined) {
     return refuse(403, 'PERMISSION_REVOKED',
       `The Session ${request.controlSessionId} was stopped by an operator; it opens nothing until it is resumed`)

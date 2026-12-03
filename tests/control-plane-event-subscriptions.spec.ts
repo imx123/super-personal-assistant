@@ -372,7 +372,7 @@ describe('the subscription an operator makes', () => {
   })
 
   it('is read back through its own route, with the dispositions of the events it saw', async () => {
-    const { address, worker } = await open()
+    const { address, worker, project } = await open()
     const created = await post(address, '/v1/console/external-subscriptions', groupSubscription(worker))
     const id = ((await created.json()) as { subscription: { subscriptionId: string } }).subscription.subscriptionId
 
@@ -392,6 +392,9 @@ describe('the subscription an operator makes', () => {
       { dispositions: { eventId: string; status: string }[] }
     expect(after.dispositions).toHaveLength(1)
     expect(after.dispositions[0]).toMatchObject({ eventId: 'evt-read', status: 'sent' })
+    expect(control!.store.db.prepare(
+      'SELECT delivered_node_id, delivered_project_id FROM external_event_dispositions WHERE event_id = ?')
+      .get('evt-read')).toMatchObject({ delivered_node_id: NODE_ID, delivered_project_id: project.id })
   })
 
   it('refuses a Session that is not there', async () => {

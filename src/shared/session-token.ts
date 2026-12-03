@@ -9,7 +9,7 @@
  * Only `node:crypto` is used. A token is a bearer secret: never log it, never include it in errors.
  */
 import { createHmac, timingSafeEqual } from 'node:crypto'
-import type { BackendKind, SessionRole } from './protocol.ts'
+import { isBackendKind, type BackendKind, type SessionRole } from './protocol.ts'
 
 /** The signed payload. Short claim names keep the wire form compact. */
 export interface SessionTokenClaims {
@@ -61,7 +61,6 @@ export class SessionTokenError extends Error {
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/
 const ROLES: ReadonlySet<string> = new Set<SessionRole>(['pm', 'worker', 'scout', 'router', 'manager'])
-const BACKENDS: ReadonlySet<string> = new Set<BackendKind>(['dsh', 'claude', 'codex'])
 
 /** The current time in whole seconds; an explicit `nowSeconds` makes issuance and verification testable. */
 function currentSeconds(nowSeconds?: number): number {
@@ -89,7 +88,7 @@ function isClaims(value: unknown): value is SessionTokenClaims {
     && typeof claims.sid === 'string' && claims.sid.length > 0
     && typeof claims.pid === 'string' && claims.pid.length > 0
     && typeof claims.role === 'string' && ROLES.has(claims.role)
-    && typeof claims.backend === 'string' && BACKENDS.has(claims.backend)
+    && isBackendKind(claims.backend)
     && typeof claims.nodeId === 'string' && claims.nodeId.length > 0
     && typeof claims.iat === 'number' && Number.isFinite(claims.iat)
     && typeof claims.exp === 'number' && Number.isFinite(claims.exp)

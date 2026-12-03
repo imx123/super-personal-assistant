@@ -341,7 +341,9 @@ CREATE TABLE IF NOT EXISTS external_event_dispositions (
   status TEXT NOT NULL,
   reason TEXT NOT NULL,
   at TEXT NOT NULL,
-  attempt INTEGER NOT NULL);
+  attempt INTEGER NOT NULL,
+  delivered_node_id TEXT NOT NULL DEFAULT '',
+  delivered_project_id TEXT NOT NULL DEFAULT '');
 CREATE UNIQUE INDEX IF NOT EXISTS external_event_dispositions_event
   ON external_event_dispositions(subscription_id, source_id, event_id);
 CREATE INDEX IF NOT EXISTS external_event_dispositions_rate
@@ -933,6 +935,15 @@ export class EventSubscriptionService {
     return row === undefined ? undefined : this.dispositionView(row)
   }
 
+  /** A delivered observation, scoped to the device and Project recorded when it was claimed. */
+  dispositionForNode(dispositionId: string, nodeId: string): (ExternalDispositionView & { projectId: string }) | undefined {
+    const row = this.store.db.prepare(
+      "SELECT * FROM external_event_dispositions WHERE disposition_id = ? AND delivered_node_id = ? AND status = 'sent'")
+      .get(dispositionId, nodeId) as Record<string, unknown> | undefined
+    if (row === undefined) return undefined
+    return { ...this.dispositionView(row), projectId: String(row.delivered_project_id ?? '') }
+  }
+
   /**
    * Change one subscription that already exists, for a person.
    *
@@ -1480,7 +1491,9 @@ export class EventSubscriptionService {
     }
     // The claim: the event is reserved for this subscription before it goes on the wire. The write is exclusive, so a
     // second delivery that reaches this point at the same moment finds the row and stands down.
-    if (!this.insertDisposition(current.subscriptionId, event, 'dispatching', '')) {
+    const project = this.store.projects.get(resolved.handle.projectId)
+    const destination = { nodeId: resolved.handle.binding.nodeId, projectId: project?.id ?? current.scopeProjectId }
+    if (!this.insertDisposition(current.subscriptionId, event, 'dispatching', '', destination)) {
       this.bumpDuplicate(current.subscriptionId)
       return { kind: 'duplicate' }
     }
@@ -1905,12 +1918,12 @@ export class EventSubscriptionService {
    * same moment finds the row and stands down. The answer says whether this call is the one that reserved it.
    */
   private insertDisposition(subscriptionId: string, event: SyntheticEvent, status: ExternalDispositionStatus,
-    reason: string): boolean {
+    reason: string, destination?: { nodeId: string; projectId: string }): boolean {
     const result = this.store.db.prepare(
       'INSERT OR IGNORE INTO external_event_dispositions (disposition_id, subscription_id, source_id, event_id, '
-      + 'event_type, status, reason, at, attempt) VALUES (?,?,?,?,?,?,?,?,?)')
+      + 'event_type, status, reason, at, attempt, delivered_node_id, delivered_project_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
       .run(`disposition-${randomUUID()}`, subscriptionId, event.sourceId, event.eventId, event.eventType, status,
-        reason.slice(0, 300), this.host.now(), 1)
+        reason.slice(0, 300), this.host.now(), 1, destination?.nodeId ?? '', destination?.projectId ?? '')
     return Number(result.changes ?? 0) === 1
   }
 
@@ -2752,6 +2765,14 @@ export class EventSubscriptionService {
   private migrate(): void {
     this.migrateSubscriptions()
     this.migrateDispositions()
+    const columns = this.store.db.prepare('PRAGMA table_info(external_event_dispositions)').all()
+    if (columns.length === 0) return
+    const existing = new Set(columns.map(column => column.name))
+    for (const column of ['delivered_node_id', 'delivered_project_id']) {
+      if (!existing.has(column)) {
+        this.store.db.exec(`ALTER TABLE external_event_dispositions ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`)
+      }
+    }
   }
 
   /** Add the columns an earlier build did not have. */

@@ -102,11 +102,12 @@ export function nodeIdOf(scope: MemoryScope): string {
 /**
  * Who acts.
  *
- * The operator is a person at the console, the three roles are Sessions of this control plane, and the manager is the
+ * The operator is a person at the console, the three roles are Sessions of this control plane, the manager is the
  * limited system role of `P5-4` — it exists here so that the transitions it will use are the same ones, and it grants
- * nothing that a Session record could not grant it.
+ * nothing that a Session record could not grant it — and the node is the door a device comes in through: it is not a
+ * Session and holds none, and it may only speak about the machine it is and about the work it really does.
  */
-export type MemoryRole = 'operator' | 'router' | 'pm' | 'worker' | 'manager'
+export type MemoryRole = 'operator' | 'router' | 'pm' | 'worker' | 'manager' | 'node'
 
 /**
  * The caller, as the control plane authenticated it.
@@ -140,7 +141,7 @@ export interface MemoryScopeSet {
  * The operator reads everything this control plane holds. The Router manages the pool of this control plane, so it
  * reads every scope of it. A PM reads the global scope, the node it is bound to and its own Project. A Worker reads
  * the global scope, its node and the Project of the Ticket it works on — the same three, restricted further by the
- * work it holds.
+ * work it holds. A node reads the same three: it is not a Session and holds no work of its own.
  */
 export function allowedScopes(caller: MemoryCaller): MemoryScopeSet {
   if (caller.role === 'operator' || caller.role === 'router' || caller.role === 'manager') {
@@ -174,6 +175,10 @@ export interface MemoryProposalAuthority {
  * The operator and the Router may propose for any scope this control plane knows. A PM may propose for the global
  * scope, for its own node and for its own Project — a proposal for the global scope waits for a person. A Worker may
  * propose for its own node and its own Project only: a Worker has no business stating a preference of the person's.
+ *
+ * A node is the door a device comes in through: it is not a Session and holds none. It proposes for the machine it
+ * is, for the Project it really works for, and for the person — and the last one waits for a person like every other
+ * global fact.
  */
 export function proposalAuthority(caller: MemoryCaller): MemoryProposalAuthority {
   if (caller.role === 'operator') {
@@ -192,7 +197,7 @@ export function proposalAuthority(caller: MemoryCaller): MemoryProposalAuthority
   return {
     anyScope: false,
     scopes,
-    globalAllowed: caller.role === 'pm',
+    globalAllowed: caller.role === 'pm' || caller.role === 'node',
     globalNeedsHuman: true,
   }
 }
@@ -304,6 +309,14 @@ export interface MemorySourceRecord {
    * never written into the memory table — only the id of the message and a redacted line about it are.
    */
   readonly text?: string
+  /**
+   * The digest of the words the record stands for, when the record keeps no words of its own.
+   *
+   * A source that does not keep the text it vouches for may still say which text it vouches for: the digest covers the
+   * scope and the exact words, so a fact that leans on it has to be that very text in that very scope. It is a digest
+   * and not a copy — the words are never written down a second time, and the digest says nothing a reader could read.
+   */
+  readonly statementDigest?: string
 }
 
 /** How the control plane is asked about a record a source reference names. */
@@ -356,12 +369,19 @@ export function validateSourceRefs(inputs: readonly SourceRefInput[], resolve: S
     if (record.tainted) tainted = true
     if (record.authoritative) authoritative = true
     if (input.kind === 'operator_message') operatorMessage = true
-    // The words of a fact that claims to be the person's own must be found in the person's own message. A fact that is
-    // not there may come from a quotation, from an attachment or from a paraphrase of somebody else's words, and then it
-    // is not the person's own words: it loses the trust of them and stays untrusted all the way down.
-    if (input.kind === 'operator_message' && options.content !== undefined && record.text !== undefined
-      && !groundedInMessage(options.content, record.text)) {
-      tainted = true
+    if (input.kind === 'operator_message') {
+      // The words of a fact that claims to be the person's own must be found in the person's own message. A fact that is
+      // not there may come from a quotation, from an attachment or from a paraphrase of somebody else's words, and then it
+      // is not the person's own words: it loses the trust of them and stays untrusted all the way down.
+      //
+      // A source that keeps no words of its own says which words it vouches for with a digest instead: the fact has to
+      // be that very text in that very scope, or it leans on nothing.
+      if (record.statementDigest !== undefined) {
+        if (options.scope === undefined || options.content === undefined
+          || record.statementDigest !== statementDigest(options.scope, options.content)) tainted = true
+      } else if (record.text !== undefined && options.content !== undefined) {
+        if (!groundedInMessage(options.content, record.text)) tainted = true
+      }
     }
     // A record belongs to the Project or the machine it was made in: a fact about another one may not lean on it, or it
     // would be about something else than the record it names says.
@@ -458,6 +478,17 @@ export function contentFingerprint(content: string, scope: MemoryScope): string 
   return createHash('sha256')
     .update(`${normalizeMemoryText(content)} ${scope.scopeType} ${scope.scopeId}`)
     .digest('hex').slice(0, 32)
+}
+
+/**
+ * The digest of a statement: the words a person confirmed, bound to the scope they were confirmed for.
+ *
+ * It is what a source record keeps when it may not keep the words themselves. The words are never written down a second
+ * time, and the digest says nothing a reader could read — but it does say that a fact leaning on it has to be that very
+ * text in that very scope, so an old source may not be borrowed to vouch for another text.
+ */
+export function statementDigest(scope: MemoryScope, content: string): string {
+  return createHash('sha256').update(JSON.stringify([scope.scopeType, scope.scopeId, content])).digest('hex')
 }
 
 /**
