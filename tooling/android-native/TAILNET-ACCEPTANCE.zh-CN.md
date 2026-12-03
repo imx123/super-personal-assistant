@@ -6,7 +6,7 @@
 node tooling/android-native/tailnet-acceptance.mjs
 ```
 
-工具会在电脑 Tailscale IPv4 的 8443 端口启动临时 HTTPS 服务，并显示本次的 `pairing.txt` 路径。使用 `SA_ANDROID_ACCEPTANCE_PORT` 可为单次运行指定端口。服务只接受本次配对节点，在独立目录建立控制面与工单。配对码只交给测试手机。
+工具会在电脑 Tailscale IPv4 的 8443 端口启动临时 HTTPS 服务，并显示本次的 `pairing.txt` 路径。使用 `SA_ANDROID_ACCEPTANCE_PORT` 可为单次运行指定端口。本轮证书由 `openssl` 签发：依次使用 `SA_ANDROID_ACCEPTANCE_OPENSSL` 指定的程序、PATH 中的 `openssl`、Git for Windows 自带的 `openssl.exe`；`SA_ANDROID_ACCEPTANCE_OPENSSL_CONF` 可指定配置文件，未指定时使用 Git for Windows 的 `openssl.cnf`，该文件不存在时用 openssl 的默认配置。服务只接受本次配对节点，在独立目录建立控制面与工单。配对码只交给测试手机。
 
 安装独立调试包 `superagent-android-acceptance-20261203-r4.apk`（包名 `superagent.android.acceptance`）。手机接入移动数据和 Tailscale 后，打开「节点验收」，粘贴配对码并点击「开始验收」。Android 13 及以上会在需要时请求通知权限。手机显示逐项结果，调试包允许截图，电脑的 `evidence.jsonl` 保存同一轮记录。状态请求重试时，手机同时显示连接错误或主机返回的 HTTP 状态。
 

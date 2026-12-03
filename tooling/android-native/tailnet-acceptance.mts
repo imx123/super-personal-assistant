@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual, X509Certificate } from 'node:crypto'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, unlink, writeFile } from 'node:fs/promises'
 import { request, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer } from 'node:https'
@@ -73,6 +73,16 @@ function tailnetIpv4(value: string): boolean {
   if (!isIPv4(value)) return false
   const [first, second] = value.split('.').map(Number)
   return first === 100 && second! >= 64 && second! < 128
+}
+
+/** The openssl that signs the certificate of one run: the override, then PATH, then the Git for Windows copy. */
+function opensslCommand(): string {
+  const override = process.env.SA_ANDROID_ACCEPTANCE_OPENSSL
+  if (override) return override
+  if (spawnSync('openssl', ['version'], { stdio: 'ignore', windowsHide: true }).error === undefined) return 'openssl'
+  const bundled = process.env.ProgramFiles === undefined ? undefined : join(process.env.ProgramFiles, 'Git', 'mingw64', 'bin', 'openssl.exe')
+  if (bundled !== undefined && existsSync(bundled)) return bundled
+  throw new Error('openssl was not found. Install it or set SA_ANDROID_ACCEPTANCE_OPENSSL to its path.')
 }
 
 function authorized(req: IncomingMessage, token: string): boolean {
@@ -293,12 +303,23 @@ try {
     events.push(event)
     if (events.length > 512) events.shift()
   })
-  execFileSync('C:/Program Files/Git/mingw64/bin/openssl.exe', [
-    'req', '-config', 'C:/Program Files/Git/mingw64/etc/ssl/openssl.cnf', '-x509', '-newkey', 'rsa:2048',
-    '-noenc', '-days', '1', '-subj', '/CN=superagent-android-acceptance',
-    '-addext', `subjectAltName=IP:${bindAddress}`, '-addext', 'extendedKeyUsage=serverAuth',
-    '-keyout', keyPath, '-out', certPath,
-  ], { stdio: 'ignore', windowsHide: true })
+  const openssl = opensslCommand()
+  const opensslConfig = process.env.SA_ANDROID_ACCEPTANCE_OPENSSL_CONF
+    ?? (process.env.ProgramFiles !== undefined && existsSync(join(process.env.ProgramFiles, 'Git', 'mingw64', 'etc', 'ssl', 'openssl.cnf'))
+      ? join(process.env.ProgramFiles, 'Git', 'mingw64', 'etc', 'ssl', 'openssl.cnf')
+      : undefined)
+  try {
+    execFileSync(openssl, [
+      'req', ...(opensslConfig === undefined ? [] : ['-config', opensslConfig]), '-x509', '-newkey', 'rsa:2048',
+      '-noenc', '-days', '1', '-subj', '/CN=superagent-android-acceptance',
+      '-addext', `subjectAltName=IP:${bindAddress}`, '-addext', 'extendedKeyUsage=serverAuth',
+      '-keyout', keyPath, '-out', certPath,
+    ], { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8', windowsHide: true })
+  } catch (error) {
+    const stderr = error instanceof Error && 'stderr' in error && typeof error.stderr === 'string' ? error.stderr.trim() : ''
+    const reason = stderr === '' ? '' : ` ${stderr}`
+    throw new Error(`openssl (${openssl}) could not create the certificate of this run.${reason}`, { cause: error })
+  }
   const cert = await readFile(certPath)
   const fingerprint = new X509Certificate(cert).fingerprint256.replaceAll(':', '').toLowerCase()
   server = createServer({ key: await readFile(keyPath), cert, minVersion: 'TLSv1.2' }, (req, res) => {
