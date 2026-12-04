@@ -285,6 +285,8 @@ export const DEFAULT_SECONDARY_RETRY_MS = 5_000
 export class NodeRegistry implements NodeDispatch {
   /** The nodes, by their own id. */
   private readonly entries = new Map<string, NodeEntry>()
+  /** Only local operator-approved phone enrollments may be removed dynamically. */
+  private readonly enrolled = new Set<string>()
   /** The listeners of the merged event stream. */
   private readonly listeners = new Set<(event: NodeEvent, nodeId: string) => void>()
   /** The unsubscribe of every node's own stream. */
@@ -337,6 +339,32 @@ export class NodeRegistry implements NodeDispatch {
   androidPort(nodeId: string): AndroidOutboundPort | undefined {
     const port = this.entries.get(nodeId)?.port
     return port instanceof AndroidOutboundPort ? port : undefined
+  }
+
+  /** Install a previously sealed or newly approved phone; never replace a deployment-configured node. */
+  addEnrolledAndroid(nodeId: string, displayName: string, token: string): void {
+    if (this.closed || !/^phone-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(nodeId)
+        || !/^[A-Za-z0-9_-]{43}$/.test(token) || !displayName || displayName.length > 48
+        || this.entries.has(nodeId) || this.nodeOfCredential(token) !== undefined) throw new Error('Invalid phone enrollment')
+    const config: StaticNodeConfig = { nodeId, displayName, token, backendId: ANDROID_BACKEND_ID, kind: 'android', isPrimary: false }
+    const entry: NodeEntry = { config, port: this.defaultPort(config), lastError: '', cursor: { bootId: '', lastSeq: 0 } }
+    this.entries.set(nodeId, entry)
+    this.enrolled.add(nodeId)
+    if (this.listeners.size > 0) this.attach(entry)
+  }
+
+  isEnrolledAndroid(nodeId: string): boolean { return !this.closed && this.enrolled.has(nodeId) }
+
+  /** The bearer stops authenticating before the old connection is closed. No queued command survives. */
+  removeEnrolledAndroid(nodeId: string): boolean {
+    if (!this.enrolled.delete(nodeId)) return false
+    const port = this.androidPort(nodeId)
+    this.entries.delete(nodeId)
+    this.unsubscribes.get(nodeId)?.()
+    this.unsubscribes.delete(nodeId)
+    port?.retireCredential()
+    port?.close()
+    return true
   }
 
   /** Persist first, then synchronously replace the running credential and close only this lease. */
