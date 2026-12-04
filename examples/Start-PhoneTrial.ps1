@@ -7,10 +7,13 @@ param(
   [string]$M4Endpoint = 'https://api.minimax.io/v1/chat/completions',
   [string]$TrialRoot = (Join-Path $env:LOCALAPPDATA 'Superagent-1210-trial'),
   [string]$NodeProfile = 'superagent-trial',
+  [switch]$RotatePhoneToken,
   [ValidateRange(1024,65535)][int]$ControlPort = 47200,
   [ValidateRange(1024,65535)][int]$NodePort = 47201
 )
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'PhoneTrialPairing.ps1')
+if ($RotatePhoneToken -and $Role -ne 'Control') {throw '-RotatePhoneToken is for the stopped Control component only.'}
 function Read-LocalSecret([string]$prompt) {
   $v = Read-Host $prompt -AsSecureString
   try { return [Net.NetworkCredential]::new('', $v).Password }
@@ -31,7 +34,7 @@ if (-not [IO.Path]::IsPathRooted($TrialRoot)) {throw 'TrialRoot must be an absol
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not (Test-Path (Join-Path $repo 'lib/control.js'))) {throw 'Build the candidate checkout first.'}
 $nodeUrl = "http://127.0.0.1:$NodePort"; $controlUrl = "http://127.0.0.1:$ControlPort"
-# Store no keys, change only this terminal's process environment and restore it when the child exits.
+# Only the paired Android bearer is persisted (Windows DPAPI, CurrentUser). Change only this terminal's process environment and restore it when the child exits.
 $changed = @{}
 function Set-ProcessVar([string]$name,[string]$value) {
   if (-not $changed.ContainsKey($name)) { $changed[$name]=[Environment]::GetEnvironmentVariable($name,'Process') }
@@ -64,11 +67,34 @@ try {
   } else {
     $origin = Get-HttpsUrl $PhoneOrigin $true
     $endpoint = Get-HttpsUrl $M4Endpoint $false
-    $phone = Read-LocalSecret 'Trial ANDROID token (use this on the phone only)'
+    $pairingFile = Join-Path $TrialRoot 'control/android-pairing.dpapi'
+    $saved = Test-Path -LiteralPath $pairingFile -PathType Leaf
+    if ($RotatePhoneToken) {
+      # Check ONLY the local trial Control port, not the user's other sockets.
+      $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$ControlPort)
+      try { $probe.ExclusiveAddressUse = $true; $probe.Start() }
+      catch { throw 'Stop Control before rotating its Android bearer; its loopback port must be available.' }
+      finally { $probe.Stop() }
+    }
+    if ($saved -and !$RotatePhoneToken) {
+      $phone = Read-PhonePairing $pairingFile $origin 'trial-phone'
+    } else {
+      if ($RotatePhoneToken) { Write-Host 'Rotating the Android bearer: update the phone after restarting Control.' }
+      else { Write-Host 'Initial phone pairing: this bearer will be sealed for this Windows user and trial origin.' }
+      $phone = Read-LocalSecret 'Trial ANDROID token (match the existing phone, or provision once)'
+      if ($RotatePhoneToken -and $saved) {
+        # An unreadable/corrupt or deliberately changed-scope record can be explicitly replaced.
+        $prior = try { Read-PhonePairing $pairingFile $origin 'trial-phone' } catch { $null }
+        if ($null -ne $prior -and $prior -ceq $phone) { throw 'Rotation requires a new Android bearer, not the current one.' }
+      }
+    }
     $operator = Read-LocalSecret 'Trial Console OPERATOR token (Windows only)'
     if ($phone.Length -lt 24 -or $operator.Length -lt 24 -or (@($nodeToken,$phone,$operator) | Select-Object -Unique).Count -ne 3) {throw 'Supply three different, strong trial tokens.'}
     $key = Read-LocalSecret "M Plan key for the tool-free reader at $endpoint"
     if ([string]::IsNullOrWhiteSpace($key)) {throw 'Missing provider key.'}
+    if (!$saved -or $RotatePhoneToken) {
+      Write-PhonePairing $pairingFile $origin 'trial-phone' $phone -Replace:$saved
+    }
     Set-ProcessVar 'SUPERAGENT_PHONE_TRIAL' '1'
     Set-ProcessVar 'SUPERAGENT_PHONE_ORIGIN' $origin
     Set-ProcessVar 'SUPERAGENT_PHONE_M4_URL' $endpoint
