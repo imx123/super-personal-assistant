@@ -236,7 +236,7 @@ export interface NodeCursor {
 /** What one node of the registry knows about itself. */
 export interface NodeEntry {
   /** The node as the deployment configured it. */
-  readonly config: StaticNodeConfig
+  config: StaticNodeConfig
   /** The transport that talks to it. */
   readonly port: NodePort
   /** The node's last known status; absent while it has never answered. */
@@ -337,6 +337,20 @@ export class NodeRegistry implements NodeDispatch {
   androidPort(nodeId: string): AndroidOutboundPort | undefined {
     const port = this.entries.get(nodeId)?.port
     return port instanceof AndroidOutboundPort ? port : undefined
+  }
+
+  /** Persist first, then synchronously replace the running credential and close only this lease. */
+  rotateAndroidBearer(nodeId: string, token: string, persist: (previous: string) => void): void {
+    const entry = this.entries.get(nodeId)
+    const port = this.androidPort(nodeId)
+    if (entry?.config.kind !== 'android' || port === undefined || this.closed) {
+      throw new Error('No such paired outbound Android node')
+    }
+    if (this.nodeOfCredential(token) !== undefined) throw new Error('Credentials must be distinct')
+    const next = { ...entry.config, token }
+    persist(entry.config.token)
+    entry.config = next
+    port.retireCredential()
   }
 
   /** The primary node: the one the Router lives on. */

@@ -41,7 +41,7 @@ function Set-ProcessVar([string]$name,[string]$value) {
   [Environment]::SetEnvironmentVariable($name,$value,'Process')
 }
 try {
-  foreach ($n in 'SUPERAGENT_NODE_DEPLOYMENT_FILE','SUPERAGENT_CONTROL_DEPLOYMENT_FILE','SUPERAGENT_CONSOLE_DB','SUPERAGENT_CONSOLE_DIR','SUPERAGENT_CONTROL_VIEWER_TOKEN','SUPERAGENT_WORKSPACE_ROOT','SUPERAGENT_NODE_DATA_DIR','SUPERAGENT_NODES','SUPERAGENT_PHONE_M4_KEY','SUPERAGENT_CONTROL_TOKEN') { Set-ProcessVar $n '' }
+  foreach ($n in 'SUPERAGENT_NODE_DEPLOYMENT_FILE','SUPERAGENT_CONTROL_DEPLOYMENT_FILE','SUPERAGENT_CONSOLE_DB','SUPERAGENT_CONSOLE_DIR','SUPERAGENT_CONTROL_VIEWER_TOKEN','SUPERAGENT_WORKSPACE_ROOT','SUPERAGENT_NODE_DATA_DIR','SUPERAGENT_NODES','SUPERAGENT_TRIAL_LIVE_PHONE_PAIRING','SUPERAGENT_PHONE_M4_KEY','SUPERAGENT_CONTROL_TOKEN') { Set-ProcessVar $n '' }
   $nodeRoot = Join-Path $TrialRoot 'node'
   $profileHome = Join-Path $TrialRoot 'dsh'
   Set-ProcessVar 'SUPERAGENT_NODE_ROOT' $nodeRoot
@@ -96,6 +96,7 @@ try {
       Write-PhonePairing $pairingFile $origin 'trial-phone' $phone -Replace:$saved
     }
     Set-ProcessVar 'SUPERAGENT_PHONE_TRIAL' '1'
+    Set-ProcessVar 'SUPERAGENT_TRIAL_LIVE_PHONE_PAIRING' '1'
     Set-ProcessVar 'SUPERAGENT_PHONE_ORIGIN' $origin
     Set-ProcessVar 'SUPERAGENT_PHONE_M4_URL' $endpoint
     Set-ProcessVar 'SUPERAGENT_PHONE_DSH_PROVIDER' $ProviderId

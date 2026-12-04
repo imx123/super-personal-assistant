@@ -1151,11 +1151,13 @@ export function messageOf(error: unknown): string {
 }
 
 /** One request to the control plane, with the key in the header. */
-async function request<T>(path: string, init: { method?: string; body?: unknown } = {}, key = controlKey): Promise<T> {
+async function request<T>(path: string, init: { method?: string; body?: unknown; pairing?: true } = {}, key = controlKey): Promise<T> {
   const headers: Record<string, string> = { accept: 'application/json' }
+  if (init.pairing) headers['x-superagent-console'] = 'android-pairing'
   if (key) headers.authorization = `Bearer ${key}`
   const response = await fetch(path, {
     method: init.method ?? 'GET',
+    ...(init.pairing ? { cache: 'no-store' as const, redirect: 'error' as const } : {}),
     headers: init.body === undefined ? headers : { ...headers, 'content-type': 'application/json' },
     ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
   })
@@ -1172,6 +1174,14 @@ async function request<T>(path: string, init: { method?: string; body?: unknown 
     throw new ConsoleApiError(response.status, message)
   }
   return (text === '' ? undefined : JSON.parse(text)) as T
+}
+
+export interface AndroidPairingView { nodeId: string; revision: string }
+export function readAndroidPairing(): Promise<AndroidPairingView> {
+  return request<AndroidPairingView>('/v1/console/android-pairing')
+}
+export function rotateAndroidPairing(revision: string): Promise<AndroidPairingView & { token: string }> {
+  return request('/v1/console/android-pairing', { method: 'POST', body: { revision }, pairing: true })
 }
 
 /** One read. */

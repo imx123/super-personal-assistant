@@ -18,6 +18,7 @@ import { SessionTokenError } from '../shared/session-token.ts'
 import { DeploymentError, type DeploymentScope, type DeploymentSettings } from '../shared/deployment.ts'
 import { CONSOLE_BUNDLE, CONSOLE_CSP, ConsoleAssets } from './console-assets.ts'
 import type { AndroidCommandStream } from './android-outbound-port.ts'
+import type { PhonePairingRotation } from './phone-pairing.ts'
 import { MAX_PERMISSION_CHANGES, PermissionSyncError, type PermissionPullResponse } from './permission-sync.ts'
 import { ControlPlane, EVENT_REPLAY_LIMIT, OperatorError, ProjectScopeViolationError, SessionEnsureError, ToolCallError,
   type ToolCallErrorCode } from './control-plane.ts'
@@ -58,6 +59,7 @@ export interface ControlPlaneServerOptions {
    */
   consoleDir?: string
   deployment?: Record<DeploymentScope, DeploymentSettings>
+  phonePairing?: PhonePairingRotation | undefined
 }
 
 /** The interval an idle event stream is kept alive with, well under the usual 30–60 s proxy idle timeout. */
@@ -806,8 +808,14 @@ export class ControlPlaneServer {
         const node = decodeURIComponent(phone[1]!)
         this.nodeOwner(req,node)
         res.setHeader('Cache-Control','no-store')
-        const out = phone[2]==='policy'?this.control.phoneTasks.policy():await this.control.phoneTasks.call(node,await readJson(req))
-        return json(res,out.status,out.body)
+        if (phone[2] === 'policy') {
+          const out = this.control.phoneTasks.policy()
+          return json(res, out.status, out.body)
+        }
+        const body = await readJson(req)
+        this.nodeOwner(req, node)
+        const out = await this.control.phoneTasks.call(node, body)
+        return json(res, out.status, out.body)
       }
       const workIntents = /^\/v1\/nodes\/([^/]+)\/work-intents$/.exec(url.pathname)
       if (method === 'POST' && workIntents) {
@@ -820,7 +828,8 @@ export class ControlPlaneServer {
       }
       // Authentication runs before routing, so a route added below can never forget the check. A viewer passes only for
       // the reads further down — every one of them is a `GET` — and every write is refused right here.
-      this.authenticate(req.headers.authorization, method, url.pathname.startsWith('/v1/console/deployment/'))
+      this.authenticate(req.headers.authorization, method, url.pathname.startsWith('/v1/console/deployment/')
+        || url.pathname === '/v1/console/android-pairing')
 
       if (method === 'GET' && url.pathname === '/v1/state') return json(res, 200, this.control.state())
       if (method === 'GET' && url.pathname === '/v1/overview') return json(res, 200, this.control.overview())
@@ -966,6 +975,25 @@ export class ControlPlaneServer {
   private async handleConsole(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const method = req.method ?? 'GET'
     const path = url.pathname
+
+    if (path === '/v1/console/android-pairing' && this.options.phonePairing !== undefined) {
+      const pairing = this.options.phonePairing
+      if (method === 'GET') return json(res, 200, pairing.view())
+      if (method === 'POST') {
+        this.requireLocalPairingOrigin(req)
+        const body = await readJson(req)
+        if (typeof body.revision !== 'string' || body.revision.length !== 36 || Object.keys(body).length !== 1) {
+          throw new HttpError(400, '请刷新页面后再轮换配对密钥。')
+        }
+        let answer
+        try { answer = pairing.rotate(body.revision) }
+        catch { throw new HttpError(503, '未能写入配对密钥存储，尚未确认轮换。请检查 Windows 部署和存储，再刷新。') }
+        if (answer === undefined) throw new HttpError(409, '配对已被修改，请刷新后重新确认。')
+        this.control.recordAndroidBearerRotation(answer.nodeId)
+        return json(res, 200, answer)
+      }
+      throw new HttpError(405, 'Method not allowed')
+    }
 
     const deploymentScope = path === '/v1/console/deployment/control' ? 'control'
       : path === '/v1/console/deployment/node' ? 'node' : undefined
@@ -1986,6 +2014,8 @@ export class ControlPlaneServer {
       throw new HttpError(400, 'The observation must name the connection it belongs to')
     }
     const body = await readJson(req)
+    // A rotation may have revoked the credential while the request was uploading.
+    this.nodeOwner(req, nodeId)
     const answer = port.observe(connectionId, body)
     if (!answer.ok) {
       return json(res, answer.status, {
@@ -2006,6 +2036,20 @@ export class ControlPlaneServer {
    * powers and not one, and a phone that holds the operator's secret would hold the console's power as well. Another
    * node's credential opens that node's own stream and not this one.
    */
+  /** Only a browser on the Windows loopback console may obtain a replacement bearer. Ignore proxy origin headers. */
+  private requireLocalPairingOrigin(req: IncomingMessage): void {
+    const peers = ['127.0.0.1', '::1', '::ffff:127.0.0.1']
+    const port = req.socket.localPort
+    const hosts = ['127.0.0.1', 'localhost', '[::1]'].map(host => port === 80 ? host : host + ':' + port)
+    if (!peers.includes(req.socket.remoteAddress ?? '') || !hosts.includes(req.headers.host ?? '')
+      || req.headers.origin !== 'http://' + req.headers.host
+      || (req.headers['sec-fetch-site'] !== undefined && req.headers['sec-fetch-site'] !== 'same-origin')
+      || req.headers['x-superagent-console'] !== 'android-pairing'
+      || req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+      throw new HttpError(403, '请在 Windows 本机的控制台轮换配对密钥。')
+    }
+  }
+
   private nodeOwner(req: IncomingMessage, nodeId: string): void {
     const credential = bearer(req.headers.authorization)
     if (tokenMatches(req.headers.authorization, this.token)
@@ -2031,6 +2075,7 @@ export class ControlPlaneServer {
     if ((req.method ?? 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed')
     this.nodeOwner(req, nodeId)
     const body = await readJson(req)
+    this.nodeOwner(req, nodeId)
     const changes = body.changes
     if (!Array.isArray(changes) || Object.keys(body).length !== 1) {
       throw new HttpError(400, 'The request must carry only a list of changes')
@@ -2092,6 +2137,7 @@ export class ControlPlaneServer {
     if ((req.method ?? 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed')
     this.nodeOwner(req, nodeId)
     const body = await readJson(req)
+    this.nodeOwner(req, nodeId)
     const outcome = this.control.submitPermissionConflictResolution(nodeId, body)
     if (!outcome.ok) {
       return json(res, permissionResolutionStatus(outcome.code), { code: outcome.code, error: outcome.reason })
@@ -2113,6 +2159,7 @@ export class ControlPlaneServer {
   private async handleNodeMemoryCandidate(req: IncomingMessage, res: ServerResponse, nodeId: string): Promise<void> {
     this.nodeOwner(req, nodeId)
     const body = await readJson(req)
+    this.nodeOwner(req, nodeId)
     const outcome = this.control.submitMemoryCandidateFromNode(nodeId, body)
     if (!outcome.ok) return json(res, memoryIngressStatus(outcome.code), { code: outcome.code, error: outcome.reason })
     return json(res, outcome.replayed ? 200 : 201, outcome.receipt)
@@ -2170,6 +2217,7 @@ export class ControlPlaneServer {
   private async handleNodeWorkIntent(req: IncomingMessage, res: ServerResponse, nodeId: string): Promise<void> {
     this.nodeOwner(req, nodeId)
     const body = await readJson(req)
+    this.nodeOwner(req, nodeId)
     const outcome = await this.control.submitWorkIntentFromNode(nodeId, body)
     if (!outcome.ok) return json(res, workIntentStatus(outcome.code), { code: outcome.code, error: outcome.reason })
     return json(res, outcome.receipt.replayed ? 200 : 201, outcome.receipt)
@@ -2244,6 +2292,7 @@ export class ControlPlaneServer {
   private async handleNodeMemoryBodies(req: IncomingMessage, res: ServerResponse, nodeId: string): Promise<void> {
     this.nodeOwner(req, nodeId)
     const body = await readJson(req)
+    this.nodeOwner(req, nodeId)
     for (const key of Object.keys(body)) {
       if (key !== 'snapshot' && key !== 'memoryIds') {
         return json(res, 400, { code: 'invalid_request',
@@ -2313,6 +2362,7 @@ export class ControlPlaneServer {
     const nodeId = this.control.nodeOfCredential(bearer(req.headers.authorization))
     if (nodeId === undefined) throw new HttpError(401, 'A node connection credential is required')
     const body = await readJson(req)
+    this.nodeOwner(req, nodeId)
     const request: NodeTokenExchangeRequest = {
       nodeId: text(body.nodeId),
       backendId: text(body.backendId),
@@ -2340,6 +2390,7 @@ export class ControlPlaneServer {
     const nodeId = this.control.nodeOfCredential(bearer(req.headers.authorization))
     if (nodeId === undefined) throw new HttpError(401, 'A node connection credential is required')
     const body = await readJson(req)
+    this.nodeOwner(req, nodeId)
     const inner = body.body
     const carried = typeof inner === 'object' && inner !== null && !Array.isArray(inner)
       ? inner as Record<string, unknown> : {}
@@ -2373,6 +2424,7 @@ export class ControlPlaneServer {
     const nodeId = this.control.nodeOfCredential(bearer(req.headers.authorization))
     if (nodeId === undefined) throw new HttpError(401, 'A node connection credential is required')
     const body = await readJson(req)
+    this.nodeOwner(req, nodeId)
     const request: WorkerTerminalReceiptRequest = {
       nodeId: text(body.nodeId),
       backendId: text(body.backendId),

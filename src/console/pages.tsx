@@ -23,6 +23,7 @@ import {
 import { Icon } from './icons.tsx'
 import { Markdown } from './markdown.tsx'
 import { MemoryKeyForm, type MemoryKeyNode } from './memory-key.tsx'
+import { AndroidPairingControl } from './phone-pairing.tsx'
 import { modelKey, readPreferences } from './preferences.ts'
 import { ROUTER_ATTACHMENT_BYTES, ROUTER_ATTACHMENT_COUNT, type RouterModel,
   type RouterOptions, type RouterTextAttachment } from '../shared/protocol.ts'
@@ -2800,6 +2801,7 @@ export function NodesPage(props: PageProps): ReactElement {
       {nodes.map(node => <NodeCard key={node.nodeId} node={node}
         {...(node.backend === 'android' ? { onRegisterKey: () => setKeyNodeId(node.nodeId) } : {})} />)}
 
+      <AndroidPairingControl />
       {keyNodeId === ''
         ? null
         : <div className="memory-block">

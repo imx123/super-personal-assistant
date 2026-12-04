@@ -10352,6 +10352,11 @@ export class ControlPlane {
     }
   }
 
+  /** Audit the fact of online rotation without receiving or storing the bearer. */
+  recordAndroidBearerRotation(nodeId: string): void {
+    this.audit.record({ actor: 'operator', kind: 'node', action: 'android-bearer-rotated', targetKind: 'node', targetId: nodeId })
+  }
+
   /** The audit trail, newest first: the facts the console's activity list shows. */
   auditEntries(options: { limit?: number; kind?: string } = {}): ConsoleAuditRow[] {
     return this.audit.entries(options)

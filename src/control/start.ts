@@ -16,6 +16,7 @@ import { DeploymentError, DeploymentSettings } from '../shared/deployment.ts'
 import { ControlPlane, type ControlPlaneOptions } from './control-plane.ts'
 import { HttpNodePort } from './http-node.ts'
 import { configuredNodes, NodeRegistry } from './node-registry.ts'
+import { PhonePairingRotation, trialWindowsPairingStore } from './phone-pairing.ts'
 import { ControlPlaneServer, type ControlPlaneServerOptions } from './server.ts'
 import { DEFAULT_AUDIT_DAYS, DEFAULT_EVENT_DAYS, DEFAULT_EVENT_ROWS } from './console-store.ts'
 
@@ -461,7 +462,11 @@ export async function startControlPlane(options: ControlPlaneStartOptions = {}):
   holder.control = control
   hasSessions = () => control.sessions.size !== 0
   // The viewer token is optional: unset (or empty), the API keeps exactly the single-token behaviour it always had.
-  const serverOptions: ControlPlaneServerOptions = { token, host, consoleDir, deployment,
+  const pairing = trialWindowsPairingStore(env, dbPath)
+  const phonePairing = pairing && registry?.androidPort(pairing.nodeId) !== undefined
+    ? new PhonePairingRotation(registry, pairing, [token, viewerToken ?? ''])
+    : undefined
+  const serverOptions: ControlPlaneServerOptions = { token, host, consoleDir, deployment, phonePairing,
     viewerToken: env.SUPERAGENT_CONTROL_VIEWER_TOKEN }
   let server: ControlPlaneServer | undefined
   try {

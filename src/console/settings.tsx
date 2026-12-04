@@ -115,7 +115,7 @@ export function SettingsPage(props: PageProps): ReactElement {
         </section>
         <section className="panel padded settings-section" id="settings-deployment">
           <h2>部署与凭据</h2>
-          <p className="settings-description">保存后，重启相应的进程即可生效。更换地址或密钥前，等正在运行的工作结束，并记下新地址或新密钥。</p>
+          <p className="settings-description">手机节点配对密钥不在这里。Windows 试用控制面的管理员可在「节点」在线轮换，不必重启。以下部署配置保存后，重启相应的进程才会生效。更换地址或密钥前，等正在运行的工作结束，并记下新地址或新密钥。</p>
           <DeploymentSettings scope="control" groups={CONTROL_FIELDS} />
           <DeploymentSettings scope="node" groups={NODE_FIELDS} />
           <p className="settings-description">DSH 的数据目录和 Agent 配置目录由节点启动器设置。模型供应商的 API 密钥在 DSH 中管理。</p>

@@ -415,6 +415,16 @@ export class AndroidOutboundPort implements NodePort {
     this.notifyDisconnect()
   }
 
+  /** The old credential must neither keep its stream nor replay unconfirmed commands into the new lease. */
+  retireCredential(): void {
+    const lease = this.lease
+    if (lease !== undefined) {
+      this.closeStream(lease.id)
+      try { lease.stream.end() } catch { /* already closed */ }
+    }
+    this.commands.clear()
+  }
+
   /** Tell the owner that this node is not there: it is offline until it dials in again. */
   private notifyDisconnect(): void {
     try {
