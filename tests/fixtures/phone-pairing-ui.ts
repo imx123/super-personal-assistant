@@ -5,7 +5,7 @@ import { expect, vi } from 'vitest'
 
 /** Optional browser smoke against the built console. Uses only a blank temporary browser profile. */
 export async function rotateThroughConsole(edge: string, profile: string, url: string, operator: string,
-  viewer: string): Promise<string> {
+  viewer: string, shortCode?: string): Promise<string> {
   const child = spawn(edge, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-sync', '--remote-debugging-port=0',
     '--remote-debugging-address=127.0.0.1', '--user-data-dir=' + profile, 'about:blank'],
@@ -58,10 +58,19 @@ export async function rotateThroughConsole(edge: string, profile: string, url: s
     await send('Page.navigate', { url: url + '/console#/nodes' })
     await signIn(viewer)
     await vi.waitFor(async () => { expect(await evaluate('document.body.innerText.includes("执行节点")')).toBe(true) })
-    expect(await evaluate('Boolean(' + query('轮换 Android 配对密钥') + ')')).toBe(false)
+    expect(await evaluate('Boolean(' + query(shortCode ? '号码一致，同意' : '轮换 Android 配对密钥') + ')')).toBe(false)
     await evaluate('sessionStorage.clear()')
     await send('Page.reload', { ignoreCache: true })
     await signIn(operator)
+    if (shortCode !== undefined) {
+      await vi.waitFor(async () => {
+        expect(await evaluate(query('号码一致，同意') + '?.getAttribute("aria-label")')).toBe(`手机上的配对码是 ${shortCode}，同意配对`)
+      })
+      await button('号码一致，同意')
+      await vi.waitFor(async () => { expect(await evaluate('document.body.innerText.includes("已同意，等待手机领取配对结果。")')).toBe(true) })
+      await send('Browser.close').catch(()=>undefined)
+      return ''
+    }
     await button('轮换 Android 配对密钥')
     await button('确认轮换')
     let token = ''

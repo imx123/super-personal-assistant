@@ -24,6 +24,7 @@ import { Icon } from './icons.tsx'
 import { Markdown } from './markdown.tsx'
 import { MemoryKeyForm, type MemoryKeyNode } from './memory-key.tsx'
 import { AndroidPairingControl } from './phone-pairing.tsx'
+import { AndroidShortCodePanel } from './phone-pairing-code.tsx'
 import { modelKey, readPreferences } from './preferences.ts'
 import { ROUTER_ATTACHMENT_BYTES, ROUTER_ATTACHMENT_COUNT, type RouterModel,
   type RouterOptions, type RouterTextAttachment } from '../shared/protocol.ts'
@@ -2788,7 +2789,8 @@ export function NodesPage(props: PageProps): ReactElement {
   const last = run.data?.run ?? null
   // The node whose Android confirmation key is being registered: empty while no form is open.
   const [keyNodeId, setKeyNodeId] = useState('')
-  const keyNodes: MemoryKeyNode[] = nodes.filter(node => node.backend === 'android').map(node => ({
+  const legacyAndroid = (node: NodeView) => node.backend === 'android' && !/^phone-[\da-f-]{36}$/.test(node.nodeId)
+  const keyNodes: MemoryKeyNode[] = nodes.filter(legacyAndroid).map(node => ({
     value: node.nodeId,
     label: node.backend === '' ? node.nodeId : `${node.nodeId}（${node.backend}）`,
   }))
@@ -2799,8 +2801,9 @@ export function NodesPage(props: PageProps): ReactElement {
       {overview.error ? <p className="empty">{overview.error}</p> : null}
       {!overview.error && nodes.length === 0 ? <p className="empty">暂无节点记录。</p> : null}
       {nodes.map(node => <NodeCard key={node.nodeId} node={node}
-        {...(node.backend === 'android' ? { onRegisterKey: () => setKeyNodeId(node.nodeId) } : {})} />)}
+        {...(legacyAndroid(node) ? { onRegisterKey: () => setKeyNodeId(node.nodeId) } : {})} />)}
 
+      <AndroidShortCodePanel />
       <AndroidPairingControl />
       {keyNodeId === ''
         ? null
@@ -2886,10 +2889,11 @@ function NodeCard(props: { node: NodeView; onRegisterKey?: () => void }): ReactE
       </dl>
       {props.onRegisterKey === undefined
         ? null
-        : <div className="detail-actions">
+        : <details className="detail-actions">
+          <summary>高级：旧版 Android 节点</summary>
           <button type="button" className="action" onClick={props.onRegisterKey}
             aria-label={`登记 ${node.nodeId} 的 Android 安装确认公钥`}>登记 Android 公钥</button>
-        </div>}
+        </details>}
     </>
   )
 }

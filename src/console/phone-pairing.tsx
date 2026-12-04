@@ -46,7 +46,7 @@ export function AndroidPairingControl(): ReactElement | null {
   }
 
   return <section className="memory-block" aria-label="手机节点配对">
-    <h3>手机节点配对：{view.nodeId}</h3>
+    <h3>旧版手机配对凭据：{view.nodeId}</h3>
     <p className="quiet">立即更换这个 Android 节点的连接密钥，无需重启 Windows 控制面，不变更安装公钥或历史任务。</p>
     {!confirm && !token ? <button type="button" className="action" disabled={busy}
       onClick={() => { setStatus(''); setConfirm(true) }}>轮换 Android 配对密钥</button> : null}

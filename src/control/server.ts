@@ -19,6 +19,7 @@ import { DeploymentError, type DeploymentScope, type DeploymentSettings } from '
 import { CONSOLE_BUNDLE, CONSOLE_CSP, ConsoleAssets } from './console-assets.ts'
 import type { AndroidCommandStream } from './android-outbound-port.ts'
 import type { PhonePairingRotation } from './phone-pairing.ts'
+import type { PhoneShortPairing } from './phone-pairing-code.ts'
 import { MAX_PERMISSION_CHANGES, PermissionSyncError, type PermissionPullResponse } from './permission-sync.ts'
 import { ControlPlane, EVENT_REPLAY_LIMIT, OperatorError, ProjectScopeViolationError, SessionEnsureError, ToolCallError,
   type ToolCallErrorCode } from './control-plane.ts'
@@ -60,6 +61,9 @@ export interface ControlPlaneServerOptions {
   consoleDir?: string
   deployment?: Record<DeploymentScope, DeploymentSettings>
   phonePairing?: PhonePairingRotation | undefined
+  phoneShortPairing?: PhoneShortPairing
+  listPhoneEnrollments?: () => { nodeId: string; label: string }[]
+  revokePhoneEnrollment?: (id: string) => boolean
 }
 
 /** The interval an idle event stream is kept alive with, well under the usual 30–60 s proxy idle timeout. */
@@ -76,13 +80,13 @@ function json(res: ServerResponse, status: number, value: unknown): void {
   res.end(JSON.stringify(value))
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(req: IncomingMessage, limit = 128 * 1024): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
     const bytes = Buffer.from(chunk)
     size += bytes.length
-    if (size > 128 * 1024) throw new HttpError(413, 'Request body is too large')
+    if (size > limit) throw new HttpError(413, 'Request body is too large')
     chunks.push(bytes)
   }
   if (size === 0) return {}
@@ -736,6 +740,18 @@ export class ControlPlaneServer {
       if (url.pathname === '/v1/nodes/receipts') return await this.handleNodeTerminalReceipt(req, res)
 
       const method = req.method ?? 'GET'
+      const shortPairing = /^\/v1\/android-pairing\/(begin|reveal|poll)$/.exec(url.pathname)
+      if (shortPairing) {
+        const pairing = this.options.phoneShortPairing
+        if (!pairing) throw new HttpError(404, 'Short-code pairing is not configured')
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed')
+        if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+          throw new HttpError(415, 'Expected JSON')
+        }
+        const out = pairing.handle(shortPairing[1]!,await readJson(req,4096))
+        if (out.status === 429) res.setHeader('Retry-After','2')
+        return json(res,out.status,out.body)
+      }
       // The two doors of the Android outbound channel. An Android node dials in: it holds the stream of its commands open
       // and posts its answers back. Both doors are recognised here — **before** the operator's check — and both are opened
       // by the node's *own* connection credential and by nothing else, so the phone never has to hold an operator's secret
@@ -829,7 +845,7 @@ export class ControlPlaneServer {
       // Authentication runs before routing, so a route added below can never forget the check. A viewer passes only for
       // the reads further down — every one of them is a `GET` — and every write is refused right here.
       this.authenticate(req.headers.authorization, method, url.pathname.startsWith('/v1/console/deployment/')
-        || url.pathname === '/v1/console/android-pairing')
+        || url.pathname === '/v1/console/android-pairing' || url.pathname.startsWith('/v1/console/android-code-pairing'))
 
       if (method === 'GET' && url.pathname === '/v1/state') return json(res, 200, this.control.state())
       if (method === 'GET' && url.pathname === '/v1/overview') return json(res, 200, this.control.overview())
@@ -975,6 +991,31 @@ export class ControlPlaneServer {
   private async handleConsole(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const method = req.method ?? 'GET'
     const path = url.pathname
+
+    if (path === '/v1/console/android-code-pairing' && this.options.listPhoneEnrollments !== undefined) {
+      this.requireLoopbackPairing(req)
+      const pairing = this.options.phoneShortPairing
+      if (method === 'GET') return json(res,200,{ enabled:pairing !== undefined, pending:pairing?.pending() ?? [],
+        devices:this.options.listPhoneEnrollments().map(({nodeId,label})=>({nodeId,label})) })
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed')
+      this.requireLocalPairingOrigin(req)
+      const body = await readJson(req,4096)
+      if (typeof body.id !== 'string' || body.id.length > 96 || Object.keys(body).length !== 2) {
+        throw new HttpError(400, '配对状态已改变，请重新核对。')
+      }
+      if (body.action === 'approve' || body.action === 'reject') {
+        if (!pairing?.decide(body.id,body.action === 'approve')) throw new HttpError(409, '该请求已过期或已处理。')
+        return json(res,200,{ state:body.action === 'approve' ? 'allowed' : 'rejected' })
+      }
+      if (body.action === 'revoke') {
+        let revoked
+        try { revoked = this.options.revokePhoneEnrollment?.(body.id) }
+        catch { throw new HttpError(503, '无法保存撤销，请检查 Windows 本机配对存储。') }
+        if (!revoked) throw new HttpError(409, '该手机已解除配对或不存在。')
+        return json(res,200,{ state:'revoked' })
+      }
+      throw new HttpError(400, '未知配对操作。')
+    }
 
     if (path === '/v1/console/android-pairing' && this.options.phonePairing !== undefined) {
       const pairing = this.options.phonePairing
@@ -2037,12 +2078,19 @@ export class ControlPlaneServer {
    * node's credential opens that node's own stream and not this one.
    */
   /** Only a browser on the Windows loopback console may obtain a replacement bearer. Ignore proxy origin headers. */
-  private requireLocalPairingOrigin(req: IncomingMessage): void {
+  private requireLoopbackPairing(req: IncomingMessage): void {
     const peers = ['127.0.0.1', '::1', '::ffff:127.0.0.1']
     const port = req.socket.localPort
     const hosts = ['127.0.0.1', 'localhost', '[::1]'].map(host => port === 80 ? host : host + ':' + port)
     if (!peers.includes(req.socket.remoteAddress ?? '') || !hosts.includes(req.headers.host ?? '')
-      || req.headers.origin !== 'http://' + req.headers.host
+      || (req.headers['sec-fetch-site'] !== undefined && !['same-origin','none'].includes(req.headers['sec-fetch-site']))) {
+      throw new HttpError(403, '请在 Windows 本机控制台配对手机。')
+    }
+  }
+
+  private requireLocalPairingOrigin(req: IncomingMessage): void {
+    this.requireLoopbackPairing(req)
+    if (req.headers.origin !== 'http://' + req.headers.host
       || (req.headers['sec-fetch-site'] !== undefined && req.headers['sec-fetch-site'] !== 'same-origin')
       || req.headers['x-superagent-console'] !== 'android-pairing'
       || req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {

@@ -8,6 +8,8 @@ param(
   [string]$TrialRoot = (Join-Path $env:LOCALAPPDATA 'Superagent-1210-trial'),
   [string]$NodeProfile = 'superagent-trial',
   [switch]$RotatePhoneToken,
+  [switch]$LegacyPhoneToken,
+  [string]$PhoneTlsCertificate,
   [ValidateRange(1024,65535)][int]$ControlPort = 47200,
   [ValidateRange(1024,65535)][int]$NodePort = 47201
 )
@@ -41,7 +43,7 @@ function Set-ProcessVar([string]$name,[string]$value) {
   [Environment]::SetEnvironmentVariable($name,$value,'Process')
 }
 try {
-  foreach ($n in 'SUPERAGENT_NODE_DEPLOYMENT_FILE','SUPERAGENT_CONTROL_DEPLOYMENT_FILE','SUPERAGENT_CONSOLE_DB','SUPERAGENT_CONSOLE_DIR','SUPERAGENT_CONTROL_VIEWER_TOKEN','SUPERAGENT_WORKSPACE_ROOT','SUPERAGENT_NODE_DATA_DIR','SUPERAGENT_NODES','SUPERAGENT_TRIAL_LIVE_PHONE_PAIRING','SUPERAGENT_PHONE_M4_KEY','SUPERAGENT_CONTROL_TOKEN') { Set-ProcessVar $n '' }
+  foreach ($n in 'SUPERAGENT_NODE_DEPLOYMENT_FILE','SUPERAGENT_CONTROL_DEPLOYMENT_FILE','SUPERAGENT_CONSOLE_DB','SUPERAGENT_CONSOLE_DIR','SUPERAGENT_CONTROL_VIEWER_TOKEN','SUPERAGENT_WORKSPACE_ROOT','SUPERAGENT_NODE_DATA_DIR','SUPERAGENT_NODES','SUPERAGENT_TRIAL_LIVE_PHONE_PAIRING','SUPERAGENT_TRIAL_CODE_PAIRING','SUPERAGENT_PHONE_TLS_CERT_FILE','SUPERAGENT_PHONE_M4_KEY','SUPERAGENT_CONTROL_TOKEN') { Set-ProcessVar $n '' }
   $nodeRoot = Join-Path $TrialRoot 'node'
   $profileHome = Join-Path $TrialRoot 'dsh'
   Set-ProcessVar 'SUPERAGENT_NODE_ROOT' $nodeRoot
@@ -76,9 +78,10 @@ try {
       catch { throw 'Stop Control before rotating its Android bearer; its loopback port must be available.' }
       finally { $probe.Stop() }
     }
+    $phone = $null
     if ($saved -and !$RotatePhoneToken) {
       $phone = Read-PhonePairing $pairingFile $origin 'trial-phone'
-    } else {
+    } elseif ($RotatePhoneToken -or $LegacyPhoneToken) {
       if ($RotatePhoneToken) { Write-Host 'Rotating the Android bearer: update the phone after restarting Control.' }
       else { Write-Host 'Initial phone pairing: this bearer will be sealed for this Windows user and trial origin.' }
       $phone = Read-LocalSecret 'Trial ANDROID token (match the existing phone, or provision once)'
@@ -89,14 +92,22 @@ try {
       }
     }
     $operator = Read-LocalSecret 'Trial Console OPERATOR token (Windows only)'
-    if ($phone.Length -lt 24 -or $operator.Length -lt 24 -or (@($nodeToken,$phone,$operator) | Select-Object -Unique).Count -ne 3) {throw 'Supply three different, strong trial tokens.'}
+    if ($operator.Length -lt 24 -or $operator -eq $nodeToken) {throw 'Use distinct strong Windows node and operator tokens.'}
+    if ($null -ne $phone -and ($phone.Length -lt 24 -or $phone -eq $operator -or $phone -eq $nodeToken)) {throw 'Use a distinct Android token.'}
     $key = Read-LocalSecret "M Plan key for the tool-free reader at $endpoint"
     if ([string]::IsNullOrWhiteSpace($key)) {throw 'Missing provider key.'}
-    if (!$saved -or $RotatePhoneToken) {
+    if ($null -ne $phone -and (!$saved -or $RotatePhoneToken)) {
       Write-PhonePairing $pairingFile $origin 'trial-phone' $phone -Replace:$saved
     }
     Set-ProcessVar 'SUPERAGENT_PHONE_TRIAL' '1'
-    Set-ProcessVar 'SUPERAGENT_TRIAL_LIVE_PHONE_PAIRING' '1'
+    if ($null -ne $phone) { Set-ProcessVar 'SUPERAGENT_TRIAL_LIVE_PHONE_PAIRING' '1' }
+    Set-ProcessVar 'SUPERAGENT_TRIAL_CODE_PAIRING' '1'
+    if (!$PhoneTlsCertificate) { $PhoneTlsCertificate = Join-Path $TrialRoot 'control/phone-tls-leaf.pem' }
+    if (Test-Path -LiteralPath $PhoneTlsCertificate -PathType Leaf) {
+      Set-ProcessVar 'SUPERAGENT_PHONE_TLS_CERT_FILE' (Resolve-Path -LiteralPath $PhoneTlsCertificate).Path
+    } elseif ($PSBoundParameters.ContainsKey('PhoneTlsCertificate')) {
+      throw 'The specified HTTPS leaf certificate file does not exist.'
+    }
     Set-ProcessVar 'SUPERAGENT_PHONE_ORIGIN' $origin
     Set-ProcessVar 'SUPERAGENT_PHONE_M4_URL' $endpoint
     Set-ProcessVar 'SUPERAGENT_PHONE_DSH_PROVIDER' $ProviderId
@@ -105,13 +116,12 @@ try {
     Set-ProcessVar 'SUPERAGENT_CONTROL_HOST' '127.0.0.1'
     Set-ProcessVar 'SUPERAGENT_CONTROL_PORT' ([string]$ControlPort)
     Set-ProcessVar 'SUPERAGENT_CONTROL_DB' (Join-Path $TrialRoot 'control/control.sqlite')
-    Set-ProcessVar 'SUPERAGENT_NODES' (ConvertTo-Json -Compress -InputObject @(
-       @{nodeId='trial-win';backendId='dsh';isPrimary=$true;url=$nodeUrl;token=$nodeToken},
-       @{nodeId='trial-phone';backendId='android-native';kind='android';isPrimary=$false;token=$phone}
-    ))
+    $nodes = @(@{nodeId='trial-win';backendId='dsh';isPrimary=$true;url=$nodeUrl;token=$nodeToken})
+    if ($null -ne $phone) { $nodes += @{nodeId='trial-phone';backendId='android-native';kind='android';isPrimary=$false;token=$phone} }
+    Set-ProcessVar 'SUPERAGENT_NODES' (ConvertTo-Json -Compress -InputObject $nodes)
     Set-ProcessVar 'SUPERAGENT_MEMORY_MAINTENANCE' 'off'
     Set-ProcessVar 'SUPERAGENT_SCHEDULER_TICK_MS' '0'
-    Write-Host "Console: $controlUrl/console | Phone: $origin | Android node ID: trial-phone"
+    Write-Host "Console: $controlUrl/console | Phone: $origin | New phones: open Nodes in the local console to approve pairing"
     & node (Join-Path $repo 'lib/control.js')
   }
   if ($LASTEXITCODE -ne 0) {throw "Trial $Role exited with code $LASTEXITCODE."}

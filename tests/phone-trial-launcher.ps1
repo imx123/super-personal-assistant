@@ -21,7 +21,7 @@ if ($Fixture) {
   $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
   $listener.Start(); try { $port = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
   try {
-    & (Join-Path $Fixture 'examples/Start-PhoneTrial.ps1') -Role Control -ProviderId synthetic -ControlPort $port -PhoneOrigin $origin -TrialRoot (Join-Path $Fixture 'trial') -RotatePhoneToken:($Case -in 'rotate','sameToken')
+    & (Join-Path $Fixture 'examples/Start-PhoneTrial.ps1') -Role Control -LegacyPhoneToken:($Case -ne 'native') -ProviderId synthetic -ControlPort $port -PhoneOrigin $origin -TrialRoot (Join-Path $Fixture 'trial') -RotatePhoneToken:($Case -in 'rotate','sameToken')
     if ($Case -in 'corrupt','foreign','sameToken') { throw 'Expected a scoped DPAPI refusal.' }
   } catch {
     if ($Case -eq 'sameToken') {
@@ -44,6 +44,12 @@ try {
   $fixtureJs = @"
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
 const cfg = JSON.parse(process.env.SUPERAGENT_NODES), phone = cfg.find(n => n.nodeId === 'trial-phone');
+assert.equal(process.env.SUPERAGENT_TRIAL_CODE_PAIRING,'1');
+if (!phone) {
+  assert.equal(cfg.length, 1);
+  assert.notEqual(process.env.SUPERAGENT_TRIAL_LIVE_PHONE_PAIRING, '1');
+  process.exit(0);
+}
 const log = path.join(__dirname, 'starts'), n = fs.existsSync(log) ? Number(fs.readFileSync(log)) : 0;
 assert.equal(phone.token, (n < 2 ? 'old' : 'new')+'-synthetic-phone-0123456789');
 assert.equal(process.env.SUPERAGENT_PHONE_ORIGIN, 'https://phone.invalid');
@@ -56,6 +62,8 @@ fs.writeFileSync(log, String(n+1));
     & $exe -NoLogo -NoProfile -NonInteractive -File $PSCommandPath -Fixture $root -Case $Name
     if ($LASTEXITCODE -ne 0) { throw "Child process failed: $Name." }
   }
+  Invoke-Case native
+  if (Test-Path -LiteralPath (Join-Path $root 'trial/control/android-pairing.dpapi')) {throw 'Default launcher created a legacy phone token.'}
   Invoke-Case first
   $cache = Join-Path $root 'trial/control/android-pairing.dpapi'
   $bytes = [IO.File]::ReadAllBytes($cache)
@@ -68,7 +76,7 @@ fs.writeFileSync(log, String(n+1));
   $bytes = [IO.File]::ReadAllBytes($cache); [IO.File]::WriteAllBytes($cache, [byte[]]$bytes[0..([int]($bytes.Length/2))])
   Invoke-Case corrupt
   if ([IO.File]::ReadAllText((Join-Path $root 'lib/starts')) -ne '4') {throw 'Unexpected Control launches.'}
-  Write-Output 'PASS: first pair, fresh process, bound origin, same-token refusal, rotation, rotated restart, corrupt cache; four expected launches.'
+  Write-Output 'PASS: code flow needs no Android token; first legacy pair, fresh process, bound origin, same-token refusal, rotation, rotated restart, corrupt cache; four expected launches.'
 } finally {
   # Only paths explicitly created by this test, never recursively remove a supplied directory.
   foreach ($p in 'examples/Start-PhoneTrial.ps1','examples/PhoneTrialPairing.ps1','lib/control.js','lib/starts','trial/control/android-pairing.dpapi') {

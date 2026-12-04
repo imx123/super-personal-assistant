@@ -1176,6 +1176,18 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
   return (text === '' ? undefined : JSON.parse(text)) as T
 }
 
+export interface AndroidCodePairing {
+  enabled: boolean
+  pending: { id: string; code: string; label: string; expiresAt: number }[]
+  devices: { nodeId: string; label: string }[]
+}
+export function readAndroidCodePairing(): Promise<AndroidCodePairing> {
+  return request('/v1/console/android-code-pairing')
+}
+export function decideAndroidCodePairing(id: string, action: 'approve' | 'reject' | 'revoke'): Promise<{state:string}> {
+  return request('/v1/console/android-code-pairing', { method: 'POST', body: { id, action }, pairing:true })
+}
+
 export interface AndroidPairingView { nodeId: string; revision: string }
 export function readAndroidPairing(): Promise<AndroidPairingView> {
   return request<AndroidPairingView>('/v1/console/android-pairing')

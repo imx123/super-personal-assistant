@@ -17,6 +17,9 @@ import { ControlPlane, type ControlPlaneOptions } from './control-plane.ts'
 import { HttpNodePort } from './http-node.ts'
 import { configuredNodes, NodeRegistry } from './node-registry.ts'
 import { PhonePairingRotation, trialWindowsPairingStore } from './phone-pairing.ts'
+import { PhoneShortPairing } from './phone-pairing-code.ts'
+import { trustedPhoneLeaf } from './phone-pairing-tls.ts'
+import { PhoneEnrollmentStore } from './phone-enrollment.ts'
 import { ControlPlaneServer, type ControlPlaneServerOptions } from './server.ts'
 import { DEFAULT_AUDIT_DAYS, DEFAULT_EVENT_DAYS, DEFAULT_EVENT_ROWS } from './console-store.ts'
 
@@ -364,7 +367,7 @@ export async function startControlPlane(options: ControlPlaneStartOptions = {}):
   const base = options.env ?? process.env
   let hasSessions = (): boolean => false
   const deployment = deploymentSettings(base, () => hasSessions())
-  const env = { ...deployment.control.active, ...deployment.node.overrides }
+  const env: Record<string,string|undefined> = { ...deployment.control.active, ...deployment.node.overrides }
   const token = required(env, 'SUPERAGENT_CONTROL_TOKEN')
   const root = env.SUPERAGENT_NODE_ROOT ?? join(process.cwd(), '.superagent-control')
   const dbPath = env.SUPERAGENT_CONTROL_DB ?? join(root, 'control.sqlite')
@@ -470,6 +473,27 @@ export async function startControlPlane(options: ControlPlaneStartOptions = {}):
     viewerToken: env.SUPERAGENT_CONTROL_VIEWER_TOKEN }
   let server: ControlPlaneServer | undefined
   try {
+    const origin = env.SUPERAGENT_PHONE_ORIGIN
+    if (process.platform === 'win32' && registry && origin && isAbsolute(dbPath)
+        && env.SUPERAGENT_PHONE_TRIAL === '1' && env.SUPERAGENT_TRIAL_CODE_PAIRING === '1') {
+      const enrollments = PhoneEnrollmentStore.open(join(dirname(dbPath),'phone-enrollments.dpapi'),origin)
+      enrollments.restore(registry,[token,viewerToken ?? ''])
+      serverOptions.listPhoneEnrollments = () => enrollments.list()
+      serverOptions.revokePhoneEnrollment = nodeId => {
+        const identity = enrollments.list().find(row => row.nodeId === nodeId)
+        if (!identity || !enrollments.revoke(nodeId,registry)) return false
+        serverOptions.phoneShortPairing?.invalidateInstallation(identity.installationId)
+        return true
+      }
+      const pin = await trustedPhoneLeaf(origin,env.SUPERAGENT_PHONE_TLS_CERT_FILE)
+      if (pin !== undefined) {
+        serverOptions.phoneShortPairing = new PhoneShortPairing(origin,pin,identity => enrollments.enroll(identity,registry,
+          (id,key) => {
+            const registered=control.registerMemoryStatementKey(id,key)
+            return registered.ok && !registered.key.revokedAt && !registered.key.retiredAt
+          },[token,viewerToken ?? '']))
+      }
+    }
     // Built inside the guarded block, so a refused configuration — a viewer token equal to the operator's — releases the
     // database lock the kernel already holds instead of leaving a half-started process behind.
     const api = new ControlPlaneServer(control, serverOptions)
