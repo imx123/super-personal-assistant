@@ -1,0 +1,93 @@
+# Starts ONE foreground component, in an isolated trial root; does not alter other deployments or publish a listener.
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory=$true)][ValidateSet('Node','Control')][string]$Role,
+  [Parameter(Mandatory=$true)][ValidatePattern('^[a-zA-Z0-9._-]{1,60}$')][string]$ProviderId,
+  [string]$PhoneOrigin,
+  [string]$M4Endpoint = 'https://api.minimax.io/v1/chat/completions',
+  [string]$TrialRoot = (Join-Path $env:LOCALAPPDATA 'Superagent-1210-trial'),
+  [string]$NodeProfile = 'superagent-trial',
+  [ValidateRange(1024,65535)][int]$ControlPort = 47200,
+  [ValidateRange(1024,65535)][int]$NodePort = 47201
+)
+$ErrorActionPreference='Stop'
+function Read-LocalSecret([string]$prompt) {
+  $v = Read-Host $prompt -AsSecureString
+  try { return [Net.NetworkCredential]::new('', $v).Password }
+  finally { $v.Dispose() }
+}
+function Get-HttpsUrl([string]$raw,[bool]$isOrigin) {
+  $u = [Uri]::new($raw,[UriKind]::Absolute)
+  if ($u.Scheme -ne 'https' -or $u.UserInfo -or $u.Query -or $u.Fragment) {throw 'Expected HTTPS without userinfo, query or fragment.'}
+  if ($isOrigin) {
+    if ($u.AbsolutePath -ne '/') {throw 'PhoneOrigin must be an HTTPS origin without a path.'}
+    return $u.GetLeftPart([UriPartial]::Authority)
+  }
+  if ($u.AbsolutePath -cne '/v1/chat/completions') {throw 'M4 endpoint must end in /v1/chat/completions.'}
+  return $u.AbsoluteUri
+}
+if ($ControlPort -eq $NodePort) { throw 'Use two distinct loopback ports.' }
+if (-not [IO.Path]::IsPathRooted($TrialRoot)) {throw 'TrialRoot must be an absolute path.'}
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not (Test-Path (Join-Path $repo 'lib/control.js'))) {throw 'Build the candidate checkout first.'}
+$nodeUrl = "http://127.0.0.1:$NodePort"; $controlUrl = "http://127.0.0.1:$ControlPort"
+# Store no keys, change only this terminal's process environment and restore it when the child exits.
+$changed = @{}
+function Set-ProcessVar([string]$name,[string]$value) {
+  if (-not $changed.ContainsKey($name)) { $changed[$name]=[Environment]::GetEnvironmentVariable($name,'Process') }
+  [Environment]::SetEnvironmentVariable($name,$value,'Process')
+}
+try {
+  foreach ($n in 'SUPERAGENT_NODE_DEPLOYMENT_FILE','SUPERAGENT_CONTROL_DEPLOYMENT_FILE','SUPERAGENT_CONSOLE_DB','SUPERAGENT_CONSOLE_DIR','SUPERAGENT_CONTROL_VIEWER_TOKEN','SUPERAGENT_WORKSPACE_ROOT','SUPERAGENT_NODE_DATA_DIR','SUPERAGENT_NODES','SUPERAGENT_PHONE_M4_KEY','SUPERAGENT_CONTROL_TOKEN') { Set-ProcessVar $n '' }
+  $nodeRoot = Join-Path $TrialRoot 'node'
+  $profileHome = Join-Path $TrialRoot 'dsh'
+  Set-ProcessVar 'SUPERAGENT_NODE_ROOT' $nodeRoot
+  Set-ProcessVar 'SUPERAGENT_NODE_ID' 'trial-win'
+  $nodeToken = Read-LocalSecret 'Trial Windows NODE token (same private test value in BOTH terminals)'
+  if ($nodeToken.Length -lt 24) {throw 'Provide a strong node token (at least 24 characters).'}
+  Set-ProcessVar 'SUPERAGENT_NODE_TOKEN' $nodeToken
+  if ($Role -eq 'Node') {
+    if (-not (Test-Path (Join-Path $profileHome "profiles/$NodeProfile/cordis.patch.yml"))) { throw "Provision the DSH trial profile in $profileHome first; see the guide." }
+    Set-ProcessVar 'SUPERAGENT_NODE_TRIAL_M4' '1'
+    Set-ProcessVar 'SUPERAGENT_NODE_MODEL_PROVIDER' $ProviderId
+    Set-ProcessVar 'SUPERAGENT_NODE_MODEL' 'MiniMax-M4'
+    Set-ProcessVar 'SUPERAGENT_NODE_HOST' '127.0.0.1'
+    Set-ProcessVar 'SUPERAGENT_NODE_PORT' ([string]$NodePort)
+    Set-ProcessVar 'SUPERAGENT_CONTROL_URL' $controlUrl
+    Set-ProcessVar 'DSH_HOME' $profileHome
+    Set-ProcessVar 'DSH_AGENTS_HOME' (Join-Path $TrialRoot 'agents')
+    Set-ProcessVar 'DSH_TELEMETRY_DISABLED' '1'
+    $key = Read-LocalSecret 'M Plan key for the DSH trial provider (profile apiKeyEnv=TRIAL_MINIMAX_KEY)'
+    if ([string]::IsNullOrWhiteSpace($key)) {throw 'Missing provider key.'}
+    Set-ProcessVar 'TRIAL_MINIMAX_KEY' $key
+    & dsh --profile $NodeProfile
+  } else {
+    $origin = Get-HttpsUrl $PhoneOrigin $true
+    $endpoint = Get-HttpsUrl $M4Endpoint $false
+    $phone = Read-LocalSecret 'Trial ANDROID token (use this on the phone only)'
+    $operator = Read-LocalSecret 'Trial Console OPERATOR token (Windows only)'
+    if ($phone.Length -lt 24 -or $operator.Length -lt 24 -or (@($nodeToken,$phone,$operator) | Select-Object -Unique).Count -ne 3) {throw 'Supply three different, strong trial tokens.'}
+    $key = Read-LocalSecret "M Plan key for the tool-free reader at $endpoint"
+    if ([string]::IsNullOrWhiteSpace($key)) {throw 'Missing provider key.'}
+    Set-ProcessVar 'SUPERAGENT_PHONE_TRIAL' '1'
+    Set-ProcessVar 'SUPERAGENT_PHONE_ORIGIN' $origin
+    Set-ProcessVar 'SUPERAGENT_PHONE_M4_URL' $endpoint
+    Set-ProcessVar 'SUPERAGENT_PHONE_DSH_PROVIDER' $ProviderId
+    Set-ProcessVar 'SUPERAGENT_PHONE_M4_KEY' $key
+    Set-ProcessVar 'SUPERAGENT_CONTROL_TOKEN' $operator
+    Set-ProcessVar 'SUPERAGENT_CONTROL_HOST' '127.0.0.1'
+    Set-ProcessVar 'SUPERAGENT_CONTROL_PORT' ([string]$ControlPort)
+    Set-ProcessVar 'SUPERAGENT_CONTROL_DB' (Join-Path $TrialRoot 'control/control.sqlite')
+    Set-ProcessVar 'SUPERAGENT_NODES' (ConvertTo-Json -Compress -InputObject @(
+       @{nodeId='trial-win';backendId='dsh';isPrimary=$true;url=$nodeUrl;token=$nodeToken},
+       @{nodeId='trial-phone';backendId='android-native';kind='android';isPrimary=$false;token=$phone}
+    ))
+    Set-ProcessVar 'SUPERAGENT_MEMORY_MAINTENANCE' 'off'
+    Set-ProcessVar 'SUPERAGENT_SCHEDULER_TICK_MS' '0'
+    Write-Host "Console: $controlUrl/console | Phone: $origin | Android node ID: trial-phone"
+    & node (Join-Path $repo 'lib/control.js')
+  }
+  if ($LASTEXITCODE -ne 0) {throw "Trial $Role exited with code $LASTEXITCODE."}
+} finally {
+  foreach ($n in $changed.Keys) { [Environment]::SetEnvironmentVariable($n,$changed[$n],'Process') }
+}

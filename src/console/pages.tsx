@@ -1399,12 +1399,15 @@ export function HomePage(props: PageProps): ReactElement {
     element.style.height = `${Math.min(element.scrollHeight, 220)}px`
   }, [text])
 
+  const lastDraft = useRef<{ identity: string; id: string } | undefined>(undefined)
   const send = (interrupt: boolean): void => {
     const value = text.trim()
     if (!online || action.state.busy || attaching || (value === '' && attachments.length === 0)) return
     followLatest.current = true
     // The message carries its own id, so a request the browser repeats is the same message and not a second one.
-    const id = messageId()
+    const identity = JSON.stringify([value,attachments,requestedModel,interrupt,interrupt ? session?.currentTurn : null])
+    if (lastDraft.current?.identity !== identity) lastDraft.current = { identity,id:messageId() }
+    const id = lastDraft.current.id
     // The turn the operator acted on: it names the round, so a round that started in the meantime is never ended in its
     // place.
     const turn = interrupt ? session?.currentTurn : undefined
@@ -1416,6 +1419,7 @@ export function HomePage(props: PageProps): ReactElement {
         ...(attachments.length ? { attachments: attachments.map(({ name, text }) => ({ name, text })) } : {}),
         ...(requestedModel ? { model: requestedModel } : {}),
       })
+      if(lastDraft.current?.id===id) lastDraft.current=undefined
       setText(current => current === text ? '' : current)
       setAttachments([])
       setAttachmentError('')

@@ -348,11 +348,11 @@ function fakeContext(services: Record<string, unknown> = {}): { context: FakeCon
 
 describe('createDshPortHost turn start input ids', () => {
   /** A real host over a fake backend and Context; the test drives the Session events it maps. */
-  function host(options: { failPrompt?: boolean; promptGate?: Promise<void> } = {}): { host: DshPortHost
+  function host(options: { failPrompt?: boolean; promptGate?: Promise<void>; trialEvidence?: boolean } = {}): { host: DshPortHost
     emit: (sessionId: string, event: unknown) => void } {
     const fake = fakeContext()
     return {
-      host: createDshPortHost({ context: fake.context, nodeRuntime: { sessions: {
+      host: createDshPortHost({ context: fake.context, trialEvidence:options.trialEvidence, nodeRuntime: { sessions: {
         async ensure() { return {} },
         async prompt(_sessionId: string, _idempotencyKey: string, _text: string, _mode: 'queue',
           onDelivered?: () => void) {
@@ -368,6 +368,22 @@ describe('createDshPortHost turn start input ids', () => {
 
   /** The `data` a mapped event carries; the protocol leaves it `unknown`. */
   const dataOf = (event: DshPortEvent): unknown => (event as { data?: unknown }).data
+
+  it('only emits route evidence after a same-turn DSH request context and actual metered reply',()=>{
+    const {host:port,emit}=host({trialEvidence:true})
+    const events:DshPortEvent[]=[]
+    const dispose=port.onEvent(event=>events.push(event))
+    const push=(type:string,data:object)=>emit('trial-session',{type,data})
+    const reply={step:1,message:{content:[]},usage:{inputTokens:7,outputTokens:3}}
+    try {
+      push('turn/start',{turn:2});push('assistant/message',reply)
+      push('request/context',{provider:'mplan',model:'MiniMax-M4',secret:'not transmitted'})
+      push('assistant/message',reply);push('assistant/message',reply)
+      expect(events.filter(e=>e.type==='session.event'&&e.kind==='usage')).toEqual([{
+         type:'session.event',sessionId:'trial-session',kind:'usage',
+         data:{evidence:'trial_model_reply',turn:2,step:1,provider:'mplan',model:'MiniMax-M4'}}])
+    }finally{dispose()}
+  })
 
   it('reports the ids a delivery carried on the next turn start and not on the one after', async () => {
     const { host: portHost, emit } = host()

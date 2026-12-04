@@ -203,6 +203,19 @@ afterEach(() => {
 })
 
 describe('NodeSessions.ensure', () => {
+  it('locks each enabled role on every request, even for a resumed agent with a stale header',async()=>{
+    for(const role of ['router','pm','worker','manager'] as const) {
+      const h=harness({live:['trial'],sessionHeader:{config:{provider:'old',model:'other'}}})
+      const sessions=createNodeSessions(h.context,{trialM4Provider:'mplan'})
+      await sessions.ensure('trial',directory,'Synthetic trial',role)
+      const agent=h.live.get('trial')!
+      expect(await agent.ctx.run('agent/request',[{}],()=>({provider:'other',model:'wrong'}))).toMatchObject({provider:'mplan',model:'MiniMax-M4'})
+      if(role==='router'){
+        await expect(sessions.selectRouterModel('trial',{provider:'mplan',model:'MiniMax-M4'})).resolves.toBeUndefined()
+        await expect(sessions.selectRouterModel('trial',{provider:'mplan',model:'other'})).rejects.toThrow('pinned M4')
+      }
+    }
+  })
   it('creates a Session with its role preset and the profile model, then names it', async () => {
     const { context, created, presets, titles } = harness()
     const agent = await createNodeSessions(context).ensure('pm-1', directory, 'Project One', 'pm',

@@ -79,6 +79,7 @@ export interface NodeSessionsOptions {
   /** Cancels a delivery in flight; the plugin aborts it when DSH disposes the node plugin. */
   signal?: AbortSignal
   defaultModel?: RoleModel
+  trialM4Provider?:string
 }
 
 /**
@@ -95,6 +96,7 @@ export class NodeSessions implements DshPortSessions {
   private readonly signal: AbortSignal
   private readonly rolePrompts = new WeakMap<Agent, { text: string }>()
   private readonly routerModels = new WeakMap<Agent, { selected?: ModelSelection }>()
+  private readonly pinned = new WeakSet<Agent>()
   private catalog?: { expires: number; models: Promise<RouterOptions['models']> }
 
   constructor(private readonly ctx: Context, private readonly options: NodeSessionsOptions = {}) {
@@ -114,7 +116,20 @@ export class NodeSessions implements DshPortSessions {
     // could apply the route must still become runnable. `initializeRoleModel` itself skips an Agent that already has a
     // request header or a recorded selection, so a healthy repeated ensure re-reads the default but never re-seeds it.
     await this.applyDefaultModel(agent, profile)
-    if (role === 'router') this.bindRouterModel(agent)
+    // In a locked trial the Router has one route, like the other roles. Do not also install
+    // the switchable Router waterfall, since it can replay an old persisted selection.
+    if (role === 'router' && !this.options.trialM4Provider) this.bindRouterModel(agent)
+    const pinned=this.options.trialM4Provider
+    if(pinned&&!this.pinned.has(agent)){
+      const selection=await resolveRoleModel(this.ctx,{provider:pinned,model:'MiniMax-M4'})
+      if(selection.provider!==pinned||selection.model!=='MiniMax-M4')throw Error('Trial M4 route resolved to another model')
+      // Applied to EVERY role / request, including resumed workers whose old selection would otherwise win.
+      agent.ctx.on('agent/request',async(_payload,next)=>{
+        const request=await next()
+        return {...request,provider:selection.provider,model:selection.model}
+      },{prepend:true})
+      this.pinned.add(agent)
+    }
     this.applyTitle(agent, title)
     return agent
   }
@@ -193,6 +208,11 @@ export class NodeSessions implements DshPortSessions {
   }
 
   async selectRouterModel(sessionId: string, model: RouterModel): Promise<void> {
+    if(this.options.trialM4Provider) {
+      if(model.provider!==this.options.trialM4Provider||model.model!=='MiniMax-M4') throw Error('Trial node allows only its pinned M4 route')
+      if(!this.pinned.has(this.ctx.agents.get(sessionId as SessionId) as Agent))throw Error('The pinned Router Session is not loaded')
+      return
+    }
     const agent = this.ctx.agents.get(sessionId as SessionId)
     const route = agent && this.routerModels.get(agent)
     if (!agent || !route) throw new Error('The Router Session is not loaded')
@@ -208,9 +228,10 @@ export class NodeSessions implements DshPortSessions {
 
   async routerOptions(sessionId: string): Promise<RouterOptions> {
     const agent = this.ctx.agents.get(sessionId as SessionId)
-    const options: RouterOptions = { models: await this.modelCatalog() }
+    const pinned = this.options.trialM4Provider ? { provider: this.options.trialM4Provider, model: 'MiniMax-M4' } : undefined
+    const options: RouterOptions = { models: pinned ? [{...pinned,name:pinned.model}] : await this.modelCatalog() }
     const fallback = this.options.defaultModel ?? serviceOf<AgentDefaultModel>(this.ctx, 'agentDefaultModel')?.currentSelection()
-    const selected = agent ? this.routerModels.get(agent)?.selected ?? agent.session.requestHeader()?.config ?? fallback : fallback
+    const selected = pinned ?? (agent ? this.routerModels.get(agent)?.selected ?? agent.session.requestHeader()?.config ?? fallback : fallback)
     if (selected?.provider && selected.model) options.selected = { provider: selected.provider, model: selected.model }
     if (!agent) return options
     const log = agent.session.snapshotEvents()

@@ -1,0 +1,15 @@
+{
+  "values": [
+    1,
+    "superagent.phone-task.v1",
+    "android-test",
+    "安装-A",
+    "key.1",
+    "00000000-0000-4000-8000-000000000001",
+    "read",
+    1800000000000,
+    "{\"target\":\"含引号\\\"和 emoji 🐱\"}"
+  ],
+  "canonical": "[1,\"superagent.phone-task.v1\",\"android-test\",\"安装-A\",\"key.1\",\"00000000-0000-4000-8000-000000000001\",\"read\",1800000000000,\"{\\\"target\\\":\\\"含引号\\\\\\\"和 emoji 🐱\\\"}\"]",
+  "sha256": "84a5632ec3e3fee4809c34d3f820e394df82ade05b347cc180a78c4adf43e0f9"
+}

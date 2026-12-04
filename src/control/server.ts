@@ -801,6 +801,14 @@ export class ControlPlaneServer {
       // their own with. Both are opened by the node's *own* connection credential and by nothing else, exactly like the
       // door its memory candidates travel up through — and the device bearer alone is not enough for either: the
       // confirmation itself is signed by the key the operator registered for that installation.
+      const phone = /^\/v1\/nodes\/([^/]+)\/phone-tasks\/(policy|request)$/.exec(url.pathname)
+      if(phone && ((phone[2]==='policy' && method==='GET')||(phone[2]==='request' && method==='POST'))) {
+        const node = decodeURIComponent(phone[1]!)
+        this.nodeOwner(req,node)
+        res.setHeader('Cache-Control','no-store')
+        const out = phone[2]==='policy'?this.control.phoneTasks.policy():await this.control.phoneTasks.call(node,await readJson(req))
+        return json(res,out.status,out.body)
+      }
       const workIntents = /^\/v1\/nodes\/([^/]+)\/work-intents$/.exec(url.pathname)
       if (method === 'POST' && workIntents) {
         return await this.handleNodeWorkIntent(req, res, decodeURIComponent(workIntents[1]!))

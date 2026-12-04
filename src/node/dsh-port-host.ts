@@ -134,6 +134,8 @@ export interface DshPortHostInput {
   /** Version `NodeStatus` reports; the plugin passes its own and a test pins one. */
   version?: string
   capabilities?: readonly string[]
+  /** Emit bounded route evidence only for the opt-in M4 trial. */
+  trialEvidence?: boolean
   /**
    * Base URL of the independent control plane's HTTP API. When present, `ensureSession` registers the role's proxy
    * tools (`control_project` and `control_create_tickets` for a PM, `control_report` for a Worker) and appends their
@@ -328,6 +330,7 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHostWithOutbo
    * is not one the turn took, while the first turn after an insertion must carry its ids.
    */
   const deliveries = new Map<string, Map<string, PendingDelivery>>()
+  const trialContexts=new Map<string,{turn:number;provider:string;model:string}>()
 
   /**
    * The turn each Session is running, by the node's own turn facts.
@@ -1032,6 +1035,27 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHostWithOutbo
           // The node's own turn facts are read in the one place the Session events are already watched: the interrupt
           // names the turn it ends, and a second registration would be a second thing to register and to release.
           noteTurnFact(sessionId, event)
+          if(input.trialEvidence){
+            const turn=turnState.get(sessionId)?.current
+            if(event.type==='turn/start'||event.type==='turn/end')trialContexts.delete(sessionId)
+            if(turn!==undefined && event.type==='request/context'){
+              const {provider,model}=event.data
+              // Strictly the non-secret logical IDs; never copy request headers, URL credentials, traces or messages.
+              if(/^[A-Za-z0-9_.:-]{1,96}$/.test(provider)&&/^[A-Za-z0-9_.:/-]{1,128}$/.test(model))
+                trialContexts.set(sessionId,{turn,provider,model})
+              else trialContexts.delete(sessionId)
+            }
+            if(event.type==='assistant/message'&&event.data.usage){
+              const route=trialContexts.get(sessionId)
+              if(route && route.turn===turn){
+                listener({type:'session.event',sessionId,kind:'usage',data:{
+                   evidence:'trial_model_reply',...route,step:event.data.step,
+                   ...(sessionGuards.get(sessionId)?.role?{role:sessionGuards.get(sessionId)!.role}:{})
+                }})
+                trialContexts.delete(sessionId)
+              }
+            }
+          }
           // The backend's own file sandbox refuses a call in its result and names the call it belongs to; the call and
           // its result are read here, where the Session events are already watched.
           noteNativeCall(sessionId, event)
@@ -1040,7 +1064,7 @@ export function createDshPortHost(input: DshPortHostInput): DshPortHostWithOutbo
           // events are already watched, so a digest of a Session's activity is a fact and never a guess.
           noteToolCall(sessionId, event)
           noteToolResult(sessionId, event)
-          const mapped = portEvent(sessionId, event, takeReadyInputs)
+          const mapped = portEvent(sessionId, event, takeReadyInputs, turnsOf(sessionId).current)
           if (mapped) listener(mapped)
         }),
       ]
@@ -3245,7 +3269,7 @@ function requiredState(value: unknown): WorkerReportState {
  * and does not ride the turn. A turn without ready Inputs stays exactly as it was, and the control plane reads no ids.
  */
 function portEvent(sessionId: string, event: SessionEvent,
-  takeReadyInputs: (sessionId: string) => string[]): DshPortEvent | undefined {
+  takeReadyInputs: (sessionId: string) => string[], currentTurn?:number): DshPortEvent | undefined {
   switch (event.type) {
     case 'turn/start': {
       const inputIds = takeReadyInputs(sessionId)
@@ -3267,7 +3291,7 @@ function portEvent(sessionId: string, event: SessionEvent,
         data: { role: 'user', text: textOf(event.data.content), source: event.data.source.kind } }
     case 'assistant/message':
       return { type: 'session.event', sessionId, kind: 'message',
-        data: { role: 'assistant', step: event.data.step, text: textOf(event.data.message.content) } }
+        data: { role: 'assistant', ...(currentTurn===undefined?{}:{turn:currentTurn}), step: event.data.step, text: textOf(event.data.message.content) } }
     default:
       return undefined
   }

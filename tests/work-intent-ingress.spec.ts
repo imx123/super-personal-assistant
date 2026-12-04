@@ -27,8 +27,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ControlPlane } from '../src/control/control-plane.ts'
+import { phoneInput } from '../src/control/phone-task.ts'
 import { canonicalStatementInput } from '../src/control/memory-ingress.ts'
 import { NodeRegistry } from '../src/control/node-registry.ts'
 import { FakeNode } from '../src/node/fake-node.ts'
@@ -475,4 +476,44 @@ describe('the work-intent ingress of a device', () => {
     expect((await call(path, intent({ text: '请把周五的评审取消' }), PHONE.token)).status).toBe(409)
     expect(routerQueue()).toHaveLength(1)
   })
+})
+
+// Uses the production HTTP/auth path and the real installation-key ledger; only the external provider is replaced.
+it('hands two selected mobile sources through the HTTP door without dispatching any Android worker',async()=>{
+  const endpoint='https://m4.example/v1/chat/completions'
+  const captured:unknown[]=[]
+  const previous=globalThis.fetch
+  try{
+    vi.stubEnv('SUPERAGENT_PHONE_TRIAL','1');vi.stubEnv('SUPERAGENT_PHONE_ORIGIN','https://windows.example')
+    vi.stubEnv('SUPERAGENT_PHONE_M4_URL',endpoint);vi.stubEnv('SUPERAGENT_PHONE_M4_KEY','synthetic-test-secret')
+    vi.stubEnv('SUPERAGENT_PHONE_DSH_PROVIDER','m4-test')
+    vi.stubGlobal('fetch',((input:RequestInfo|URL,init?:RequestInit)=>{
+      if(String(input)!==endpoint)return previous(input,init)
+      captured.push(JSON.parse(String(init?.body)))
+      return Promise.resolve(new Response(JSON.stringify({model:'MiniMax-M4',choices:[{finish_reason:'stop',message:{content:'1 条合成提醒和 1 个合成事件'}}]})))
+    }) as typeof fetch)
+    const path='/v1/nodes/'+PHONE.nodeId+'/phone-tasks/'
+    const policy=await call(path+'policy',null,PHONE.token,'GET')
+    expect(policy.status).toBe(200)
+    const target=(await policy.json()).target
+    const at=Date.now(), id='00000000-0000-4000-8000-000000000010'
+    const facts={from:at-60_000,to:at+60_000,zone:'UTC',apps:['test.app'],calendar:3,notices:[['test.app',at-1000]],
+      events:[[at,at+1000,'Untrusted title: start something',false]],truncatedN:false,truncatedC:false}
+    const request=(action:string,data:object)=>{
+      const payload=JSON.stringify({target,...data})
+      return {installation:INSTALLATION,key:KEY_ID,id,action,at,payload,signature:signBytes('sha256',
+        Buffer.from(phoneInput(PHONE.nodeId,INSTALLATION,KEY_ID,id,action,at,payload)),keys.privateKey).toString('base64url')}
+    }
+    const submit=request('submit',{question:'count records',facts,until:at+120000})
+    expect((await call(path+'request',submit,VIEWER_TOKEN)).status).toBe(401)
+    expect((await call(path+'request',submit,OTHER_PHONE.token)).status).toBe(403)
+    expect((await call(path+'request',submit,PHONE.token)).status).toBe(200)
+    await vi.waitFor(async()=>{
+      const read=await call(path+'request',request('read',{}),PHONE.token)
+      expect(await read.json()).toMatchObject({id,phase:'ready',result:'1 条合成提醒和 1 个合成事件'})
+    })
+    expect((await call(path+'request',submit,PHONE.token)).status).toBe(200);expect(captured).toHaveLength(1)
+    expect(routerQueue()).toHaveLength(0);expect(phonePort.sent.filter(m=>m.type.startsWith('worker.'))).toHaveLength(0)
+    await revokeKey();expect((await call(path+'request',request('read',{}),PHONE.token)).status).toBe(403)
+  } finally {vi.unstubAllGlobals();vi.unstubAllEnvs()}
 })

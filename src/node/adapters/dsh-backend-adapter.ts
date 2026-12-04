@@ -7,6 +7,7 @@
  * The capabilities are the host's own answers, not a list somebody wrote down: a host that offers no interrupt cannot end
  * a turn, and a host that cannot prove that a turn read a message says so instead of borrowing another backend's proof.
  */
+import { trialM4Capability } from '../../shared/trial-model.ts'
 import { type BackendCapabilities, type DeliveryEvidence, type NodeStatus, type RouterModel,
   type SessionInspection } from '../../shared/protocol.ts'
 import { dshProtocolCapabilities, type BackendAdapter, type BackendEnsureInput, type BackendEvent } from '../adapter.ts'
@@ -90,7 +91,7 @@ export class DshBackendAdapter implements BackendAdapter {
    */
   readonly interruptSession?: (sessionId: string, options: { turn?: number; reason?: string }) => Promise<void>
 
-  constructor(private readonly host: DshPortHost) {
+  constructor(private readonly host: DshPortHost,private readonly trialProvider?:string) {
     const interrupt = host.interruptSession
     if (interrupt) {
       this.interruptSession = async (sessionId: string, options: { turn?: number; reason?: string }): Promise<void> => {
@@ -123,12 +124,12 @@ export class DshBackendAdapter implements BackendAdapter {
    * They are the names the protocol already knows, so an older control plane reads them exactly as it read them before.
    */
   protocolCapabilities(): readonly string[] {
-    return dshProtocolCapabilities({
+    return [...dshProtocolCapabilities({
       turnInterrupt: typeof this.host.interruptSession === 'function',
       deliveryEvidence: typeof this.host.evidenceSession === 'function',
       sessionResume: true,
       gitReviewDiff: true,
-    })
+    }),...(this.trialProvider?[trialM4Capability(this.trialProvider)]:[])]
   }
 
   /** The backend's own status, with the backend's identity and the capabilities it really offers. */

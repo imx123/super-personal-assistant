@@ -54,6 +54,7 @@ export interface NodeEnvironment {
   /** Base URL of an independent control plane, when this node has one to register its proxy tools against. */
   controlUrl?: string
   defaultModel?: RoleModel
+  trialM4Provider?:string
 }
 
 /**
@@ -90,6 +91,8 @@ export function readNodeEnvironment(base: NodeJS.ProcessEnv = process.env): Node
   if (Boolean(provider) !== Boolean(model) || (!model && reasoningEffort)) {
     throw new Error('A node default model requires both provider and model')
   }
+  const trial=env.SUPERAGENT_NODE_TRIAL_M4==='1'
+  if(trial&&(!provider||!/^[a-zA-Z0-9._-]{1,60}$/.test(provider)||model!=='MiniMax-M4')) throw Error('Trial requires exact SUPERAGENT_NODE_MODEL_PROVIDER and SUPERAGENT_NODE_MODEL=MiniMax-M4')
   const requestedDataDir = env.SUPERAGENT_NODE_DATA_DIR?.trim()
   if (requestedDataDir !== undefined && requestedDataDir !== '' && !isAbsolute(requestedDataDir)) {
     throw new Error(`SUPERAGENT_NODE_DATA_DIR must be an absolute path: ${requestedDataDir}`)
@@ -101,6 +104,7 @@ export function readNodeEnvironment(base: NodeJS.ProcessEnv = process.env): Node
     nodeId: env.SUPERAGENT_NODE_ID?.trim() || 'local',
     root: resolve(requestedRoot),
     dataDir: resolve(requestedDataDir && requestedDataDir !== '' ? requestedDataDir : join(resolve(requestedRoot), 'data')),
+    ...(trial&&provider?{trialM4Provider:provider}:{}),
     ...(controlUrl === undefined ? {} : { controlUrl }),
     ...(provider && model ? { defaultModel: { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) } } : {}),
   }
@@ -127,7 +131,7 @@ export async function apply(ctx: Context): Promise<void> {
       ctx.logger.info('superagent node outbox %s: %s (%s)', audit.event, audit.key, audit.assignmentId)
     } })
   const host = createDshPortHost({ context: ctx, nodeRuntime: { sessions: createNodeSessions(ctx, {
-    signal: lifetime.signal, ...(environment.defaultModel ? { defaultModel: environment.defaultModel } : {}) }) },
+    signal: lifetime.signal, ...(environment.trialM4Provider?{trialM4Provider:environment.trialM4Provider}:{}), ...(environment.defaultModel ? { defaultModel: environment.defaultModel } : {}) }) },
   nodeId: environment.nodeId, root: environment.root,
   outbox,
   nodeToken: environment.token,
@@ -136,7 +140,7 @@ export async function apply(ctx: Context): Promise<void> {
     // The DSH host is wrapped in the DSH adapter, and the adapter is what the node talks to: it names the backend and it
     // says what the backend can really do. The node can end one running turn of one Session and keep the rest of it, so
     // it says so; it can also say what it proves about one delivery, read from the Session's own persisted history.
-    adapter: new DshBackendAdapter(host),
+    adapter: new DshBackendAdapter(host,environment.trialM4Provider),
     // The node's own outbox is the port's durable channel: a terminal fact about a Worker is written down there before it
     // is published, so a node that goes away right after it ended a Worker still leaves the fact behind.
     outbox })

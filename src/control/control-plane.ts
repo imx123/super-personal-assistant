@@ -63,6 +63,8 @@ import { InboundWorkerReceipts, workerTerminalReceiptHash } from './inbound-work
 import { PendingNodeStops } from './pending-stops.ts'
 import { MemoryIngressHub, type MemoryIngressKeyView, type MemoryIngressObservation, type MemoryIngressOutcome,
   type MemoryIngressReviewOutcome } from './memory-ingress.ts'
+import { trialM4Capability } from '../shared/trial-model.ts'
+import { PhoneTaskHub, phoneTarget, answerPhoneSources } from './phone-task.ts'
 import { NodeWorkIntentHub, type NodeWorkIntentOutcome } from './work-intent-ingress.ts'
 import { PermissionSyncHub, type PermissionBatchResult, type PermissionConflict, type PermissionPullResponse,
   type PermissionResolutionReceipt, type PermissionSubmission } from './permission-sync.ts'
@@ -2103,6 +2105,7 @@ export class ControlPlane {
    * else. It makes no Ticket and no Assignment — the words go to the very Router path a person in front of the console
    * uses — and it asks the memory ingress's own key ledger whether the confirmation is really the person's.
    */
+  readonly phoneTasks: PhoneTaskHub
   private readonly workIntents: NodeWorkIntentHub
   /**
    * The door a person hands their own decision about a permission conflict through.
@@ -2578,6 +2581,62 @@ export class ControlPlane {
       // asks that ingress's own key ledger whether a confirmation is really the person's, so there is one rule about
       // which key is in force and never two. The words go to the approved Router path under a stable id of their own,
       // and a read of an intent's state looks at the Router's durable rows and starts nothing.
+      this.phoneTasks = new PhoneTaskHub(this.store.db, {
+        now: () => Date.parse(this.now()),
+        target: () => phoneTarget(process.env,this.dispatch.primaryNodeId),
+        verify: (node,installationId,keyId,canonicalInput,signature) => this.nodeIsAndroid(node) &&
+          this.ingress.verifyUserConfirmation(node,{installationId,keyId,canonicalInput,signature}).ok,
+        answer: answerPhoneSources,
+        forward: async (id,text,counts) => {
+          const target=phoneTarget(process.env,this.dispatch.primaryNodeId)
+          if(!target||!this.nodes.get(target.primary)?.capabilities?.includes(trialM4Capability(target.provider))||
+             !this.dispatch.isOnline(target.primary))throw new OperatorError(409,'The primary DSH node has not attested the configured M4 route lock')
+          // A constant inert reference also makes an ordinary phone task take the real model path rather than a fast rule.
+          const attachment={name:'phone-task-reference.json',text:counts??'{"phoneSourcesShared":false}'}
+          await this.sendToRouter(text,[attachment],{provider:target.provider,model:target.model},{id})
+        },
+        inspect: id => {
+          const rid = 'router-req-'+id
+          const row = this.consoleStore.routerMessage('router-msg-'+id)
+          const request = this.routerRequests.get(rid)
+          const proposal = request?.proposal
+          // Never expose a report from a pre-existing Project or Ticket merely addressed by the request.
+          const project = this.store.projects.get(this.requestProjectId(rid))
+          const ticket = this.store.tickets.list().find(v=>v.origin.triggerId===rid)
+          const a = ticket && latestAssignment(ticket)
+          const owned=project?this.store.tickets.list().filter(v=>v.projectId===project.id):ticket?[ticket]:[]
+          const work=owned.filter(v=>!v.ended&&!v.archived&&!v.manualStop).slice(0,8).flatMap(v=>{
+            const current=latestAssignment(v)
+            const sid=current && this.workerSessionFor(current.id)
+            const rec=sid && this.sessions.get(sid)
+            return current&&sid&&rec&&rec.assignmentId===current.id&&!rec.revokedAt&&rec.status!=='archived'&&rec.status!=='stopped'
+              ?[{ticket:v.id,assignment:current.id,generation:this.generationOf(sid),title:v.title.slice(0,160),state:current.state,
+                ...(v.attention?{question:v.attention.question.slice(0,600)}:{})}]:[]
+          })
+          return {state:project?.latestReport?'project_report':ticket?.ended?.outcome??a?.state??row?.state??'unknown',work,
+            ...(ticket?.ended||project?.status==='ended'||project?.status==='archived'?{terminal:true}:{}),
+            ...(proposal?.state==='pending'?{proposal:{id:proposal.id,text:proposal.instruction}}:{}),
+            ...(project?{project:project.id}:{}),...(ticket?{ticket:ticket.id}:{}),
+            ...(project?.latestReport?{report:project.latestReport.summary}:a?.report?{report:a.report.summary}:{})}
+        },
+        worker: async(id,ticketId,assignmentId,generation,op,text) => {
+          const rid='router-req-'+id
+          const ticket=this.store.tickets.get(ticketId)
+          const sid=this.workerSessionFor(assignmentId)
+          const rec=this.sessions.get(sid)
+          const owned=ticket && (ticket.origin.triggerId===rid || (ticket.projectId!==undefined && ticket.projectId===this.requestProjectId(rid)))
+          if(!ticket||!owned||ticket.ended||ticket.archived||ticket.manualStop||latestAssignment(ticket)?.id!==assignmentId||
+            !rec||rec.revokedAt||rec.assignmentId!==assignmentId||this.generationOf(sid)!==generation) throw new OperatorError(409,'task assignment changed')
+          if(op==='reply'){
+            const out=await this.sendToSession(sid,text,{assignmentId});return 'worker_reply_'+out.delivered
+          }
+          const result=await this.stopWorkerAssignment(assignmentId,'Phone task owner',{expectedGeneration:generation})
+          this.noticeWorkerStop({sessionId:sid,assignmentId,ticket:result.ticket},result,'assignment')
+          return result.stopped?'worker_stop_confirmed':'work_stop_unconfirmed'
+        },
+        decide: async (id,approve) => { if(approve) await this.confirmRouterProposal(id); else await this.cancelRouterProposal(id) },
+        interrupt: async turn => (await this.interruptSessionByOperator(ROUTER_SESSION_ID,'Phone task owner',turn)).confirmed,
+      })
       this.workIntents = new NodeWorkIntentHub(this.store, {
         now: () => this.now(),
         nodeExists: nodeId => this.dispatch.portFor(nodeId) !== undefined,
@@ -2975,7 +3034,10 @@ export class ControlPlane {
     const sealed = isSealedDelivery(this.coordinationKindOf(idempotencyKey, kind))
     // The work the delivery is about travels with it: the turn that receives it is read under the Ticket and the
     // Assignment it is about, so the memories it may name are the ones it really was given.
-    await this.sendMessage(sessionId, text, undefined, 'system', { idempotencyKey, validateForSend, sealed,
+    const delivery = sessionId===ROUTER_SESSION_ID && process.env.SUPERAGENT_PHONE_TRIAL==='1' ? this.outbox.byIdempotencyKey(idempotencyKey) : undefined
+    const link = delivery && delivery.targetSessionId===ROUTER_SESSION_ID && (delivery.kind==='pm_report'||delivery.kind==='worker_report')
+      ?this.phoneTasks.reportInput(delivery.projectId,delivery.ticketId ? this.store.tickets.get(delivery.ticketId)?.origin.triggerId??'' : '',delivery.deliveryId):undefined
+    await this.sendMessage(sessionId, text, link?[link]:undefined, 'system', { idempotencyKey, validateForSend, sealed,
       ...(context === undefined ? {} : { context: { ticketId: context.ticketId, assignmentId: context.assignmentId } }) })
   }
 
@@ -4668,6 +4730,14 @@ export class ControlPlane {
    */
   private async deliverRouterMessage(entry: RouterQueueRow): Promise<'delivered' | 'failed' | 'waiting' | 'unconfirmed'> {
     const attachments = parseRouterAttachments(entry.attachments)
+    if(this.phoneTasks.ownsRouter(entry.id)){
+      const target=phoneTarget(process.env,this.dispatch.primaryNodeId)
+      if(!target||!this.nodes.get(target.primary)?.capabilities?.includes(trialM4Capability(target.provider))||
+          !this.phoneTasks.destinationStillMatches(entry.id)){
+        this.consoleStore.updateRouterMessage(entry.id,{state:'failed',error:'Phone trial route changed; a new confirmation is required'})
+        this.routerRequests.discard(entry.requestId);return 'failed'
+      }
+    }
     const model = parseRouterModel(entry.model)
     const request = { id: entry.requestId, at: entry.at, text: entry.text }
     // The setting the person stated in this very message is read out of the message itself, so it does not depend on the
@@ -5665,6 +5735,9 @@ export class ControlPlane {
    * may not be reached are both refused: the work waits for its machine, and it is never carried to another one.
    */
   private nodeForNewTicket(nodeId: string | undefined): { nodeId: string; backendId: string } {
+    if (process.env.SUPERAGENT_PHONE_TRIAL==='1' && ((nodeId||this.dispatch.primaryNodeId)!==this.dispatch.primaryNodeId || this.nodeIsAndroid(nodeId||this.dispatch.primaryNodeId))) {
+      throw new OperatorError(409,'Trial mode: only the primary Windows node is a dispatch target; Android remains a data source')
+    }
     if (nodeId === undefined || nodeId === '') {
       return { nodeId: this.dispatch.primaryNodeId, backendId: this.dispatch.primaryBackendId }
     }
@@ -8648,6 +8721,9 @@ export class ControlPlane {
     // before the Worker was: a Worker that starts now runs where its Ticket's files are, and a retry finds the same
     // machine again. An Assignment of a Project keeps the node the Project was bound to.
     const target = this.targetOfAssignment(assignmentId, ticketId)
+    if(process.env.SUPERAGENT_PHONE_TRIAL==='1' && (target.nodeId!==this.dispatch.primaryNodeId || this.nodeIsAndroid(target.nodeId) || !this.nodes.get(target.nodeId)?.capabilities?.includes(trialM4Capability(phoneTarget(process.env,this.dispatch.primaryNodeId)?.provider??'unconfigured')))) {
+      throw new OperatorError(409,'Trial mode: only the M4-pinned primary Windows Worker may be dispatched')
+    }
     this.requireNodeOnline(target.nodeId)
     const at = this.now()
     const retry = existing !== undefined
@@ -8867,7 +8943,8 @@ export class ControlPlane {
       // The message goes to the node that owns the Session: a Worker of another machine is messaged on that machine.
       const nodeId = this.nodeOfSession(sessionId)
       await this.send(nodeId, { ...this.base(key, nodeId), type: 'session.message', sessionId, text: delivery.message,
-        sessionToken: token, ...(inputIds && inputIds.length ? { inputIds } : {}),
+        sessionToken: token, ...(inputIds && inputIds.length ? { inputIds } :
+          sessionId===ROUTER_SESSION_ID&&process.env.SUPERAGENT_PHONE_TRIAL==='1'?{inputIds:['unscoped-router-input']} : {}),
         ...(options.routerModel ? { routerModel: options.routerModel } : {}) })
     } catch (error) {
       // The delivery did not go out. A missing receipt is not a refusal: the message may have arrived, so the block is
@@ -9628,7 +9705,7 @@ export class ControlPlane {
    * Session that is left over, and the domain keeps the newer Assignment untouched.
    */
   private async stopWorkerAssignment(assignmentId: string, reason: string,
-    options: { stale?: 'refuse' | 'cancel' } = {}): Promise<{
+    options: { stale?: 'refuse' | 'cancel'; expectedGeneration?:string } = {}): Promise<{
       stopped: boolean; error?: string; sessionId?: string; ticket: Ticket
     }> {
     const ticket = this.store.tickets.list().find(item => item.assignments.some(one => one.id === assignmentId))
@@ -9639,6 +9716,7 @@ export class ControlPlane {
       const current = this.store.tickets.get(ticket.id) ?? ticket
       const latest = latestAssignment(current)
       const sessionId = this.workerSessionFor(assignmentId)
+      if(options.expectedGeneration && this.generationOf(sessionId)!==options.expectedGeneration) throw new OperatorError(409,'Assignment generation changed')
       if (!latest || latest.id !== assignmentId) {
         if (options.stale !== 'cancel') {
           throw new OperatorError(409, `The Assignment ${assignmentId} is not the current one of Ticket ${current.id}; `
@@ -12126,6 +12204,7 @@ export class ControlPlane {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.phoneTasks.close()
     this.stopHeartbeat()
     this.stopReconcile()
     this.stopMemoryMaintenance()
@@ -13087,6 +13166,9 @@ export class ControlPlane {
   private applyTurnFact(event: NodeEvent): void {
     if (event.type !== 'session.event') return
     const sessionId = event.sessionId
+    if (sessionId === ROUTER_SESSION_ID && event.nodeId === this.dispatch.primaryNodeId) {
+      this.phoneTasks.event(event.kind,event.data,this.generationOf(sessionId))
+    }
     if (event.kind === 'turn-start') {
       const turn = turnNumber(event.data)
       if (turn !== undefined) this.sessionTurns.set(sessionId, turn)
