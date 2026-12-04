@@ -11,8 +11,8 @@ function device(i: string) {
     publicKey:keys.publicKey.export({type:'spki',format:'der'}).toString('base64url') }
   return {identity,sign:(s:string)=>sign('sha256',Buffer.from(s),keys.privateKey).toString('base64url')}
 }
-function exchange(hub:PhoneShortPairing, i = 'one') {
-  const claimant=device(i), phoneNonce=fresh()
+function exchange(hub:PhoneShortPairing, i = 'one', claimant=device(i)) {
+  const phoneNonce=fresh()
   const commitment=pairCommit(claimant.identity,phoneNonce)
   const started=hub.handle('begin',{commitment})
   expect(started.status).toBe(200)
@@ -88,6 +88,22 @@ it('refuses changed commitments/labels and a fresh restart cannot revive old app
   expect(b.poll().body).toEqual({state:'expired'})
   expect(grant).not.toHaveBeenCalled()
 })
+it('only a new proof of the same installation key can replace an old, undelivered code',()=>{
+  const grant=vi.fn(()=>({nodeId:'phone',token:'fixture'}))
+  const hub=new PhoneShortPairing(origin,pin,grant)
+  const a=exchange(hub), other=exchange(hub)
+  expect(a.sendReveal().status).toBe(200)
+  expect(hub.decide(a.challenge.id,true)).toBe(true)
+  expect(other.sendReveal().status).toBe(409)
+  const retry=exchange(hub,'one',a.claimant)
+  expect(retry.sendReveal().status).toBe(200)
+  expect(a.poll().body).toEqual({state:'rejected'})
+  expect(hub.decide(a.challenge.id,true)).toBe(false)
+  expect(hub.decide(retry.challenge.id,true)).toBe(true)
+  expect(retry.poll().body).toMatchObject({state:'approved'})
+  expect(grant).toHaveBeenCalledOnce()
+})
+
 it('bounds new attempts and treats a failed issuance as terminal',()=>{
   let now=1_808_000_000_000
   const broken=vi.fn(()=>{throw new Error('test secret never returned')})

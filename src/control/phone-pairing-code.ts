@@ -115,10 +115,13 @@ export class PhoneShortPairing {
       if (!timingSafeEqual(Buffer.from(actual),Buffer.from(session.commitment))
           || !verify('sha256',Buffer.from(revealed),who.publicKey,sig)) return failure(403,'proof_refused')
       const code = pairCode(revealed)
-      if ([...this.sessions.values()].some(s => (s.state==='pending'||s.state==='allowed')
-          && (s.code===code || s.identity?.installationId===who.parts.installationId))) {
-        return failure(409,'retry_pairing')
-      }
+      const live=[...this.sessions.values()].filter(s=>s.state==='pending'||s.state==='allowed')
+      const old=live.find(s=>s.identity?.installationId===who.parts.installationId)
+      if (live.some(s=>s.code===code) || (old && (old.identity?.publicKey!==who.parts.publicKey
+          || old.identity?.keyId!==who.parts.keyId))) return failure(409,'retry_pairing')
+      // Cancel/reopen has no privileged cancel request: only possession of the exact same installation key,
+      // proven against a fresh commitment, can replace its still-undelivered pending/accepted code.
+      if (old) old.state = 'rejected'
       session.identity = who.parts
       session.publicKey = who.publicKey
       session.code = code
