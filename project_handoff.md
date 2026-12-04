@@ -1,5 +1,12 @@
 # Superagent 项目交接
 
+## 2026-12-04 合入 12/10 Windows / Android 试用候选
+
+- Astra 的控制面补丁以 e23a3a0 为父版本重放，内容核对后合入本地 next 的 b4453e6。独立 Android 工程的补丁提交为 e70c7eb，合入后补充可截图的试用构建和文档，主线为 eb1ed6f。
+- 试用有两条路径。手机本人确认的通知与日历数据交给无工具的 MiniMax-M4 读取器，结果回到同一任务。普通指令或本人另行确认的交办走 Windows 的 Router / PM / Worker，试用配置固定 MiniMax-M4。手机可查项目报告、处理提议、回复工单和请求停止。
+- 本机通过 TypeScript 类型检查、生产构建、Windows 试用脚本语法检查及 7 个相关文件的 143 项测试。用真实控制台和隔离 FakeNode 模拟首次响应丢失。页面保留草稿，重试沿用同一 ID，SQLite 只建一条 Router 队列记录。
+- Android 主机 769 项 JVM 用例通过，Trial Lint 0 错误，试用 APK 构建成功。Android 17 装机、真实 Windows DSH / MiniMax-M4 和真实数据流仍待验收。本轮合入两个本地仓库。
+
 ## 2026-12-04 Android Phase 6 主机交付与暂停点
 
 - 控制面支持手机按单资源撤销、期限更新和带安装签名的权限冲突裁决。仅 Android Worker 按当前工单工具范围获得 Phone Use 工具声明，手机仍核对会话、应用和本地授权。候选审核查询按节点、安装和意图绑定。工作意图使用独立域签名与幂等回执，复用现有 Router。
