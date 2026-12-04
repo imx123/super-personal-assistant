@@ -1,12 +1,42 @@
 # Superagent 项目交接
 
+## 2026-12-04 Android Phase 6 主机交付与暂停点
+
+- 控制面支持手机按单资源撤销、期限更新和带安装签名的权限冲突裁决。仅 Android Worker 按当前工单工具范围获得 Phone Use 工具声明，手机仍核对会话、应用和本地授权。候选审核查询按节点、安装和意图绑定。工作意图使用独立域签名与幂等回执，复用现有 Router。
+- 控制面通过类型检查、生产构建及 9 个文件的 99 项定向测试。Android 端通过 79 个套件共 767 项，含 Kotlin 与 TypeScript 经本机 HTTPS 的单资源撤销、跨节点意图和回执对账。
+- 原生 Android 源码仍在已选定的独立本地工程 superagent-android，对应本地提交 a6f5ab19fd9839888896a44b719073e62fd97e29。调试包 superagent-android-phase6-20261204-debug.apk 通过 APK v2 签名校验。SHA-256 为 8D89B051962CC65F36773BFC8E847321CA7AE6117D3827F4414908EC97CB1117。
+- 按本轮要求在当前主机验收后暂停。P6 系统权限、运行中撤权、冲突裁决与受保护窗口的真机验收留待恢复，本轮未装机。
+
+## 2026-12-04 Android Phase 6 原生日常能力与跨节点意图
+
+- Android「提交到控制面」接入节点专用的 work-intents 入口。服务端验证现有已登记安装确认公钥的独立域签名，使用按节点和 UUID 派生的合法稳定 Router 消息 ID。原话走现有 Router 队列。只读查回执不会投递，已接收与已派工分开呈现。
+- Android 新增四类本机工具入口、日历单回合工具、本机提醒和权限有效期。控制面类型检查及 35 项权限/意图定向测试通过。Android 674 项通过，已核验调试 APK v2 签名。详见 Android 交接。
+
+## 2026-12-04 Android Phase 6 跨端单项撤销
+
+- 权限同步 v1 新增按单个资源撤销。操作先由 Android 可信界面写入本机，重连后按原变更键上传。控制面按当前许可减去目标资源，保留并发新增的其他资源及有效期，继续核验节点归属、上游因果和开放冲突。
+- 旧客户端拉取仍收到完整快照和旧格式增量。旧控制面缺少能力声明时新版 Android 保留待发记录。控制面类型检查和 25 项权限同步用例通过，Android 548 项通过，含本机 HTTPS 集成及丢失回执后的幂等重放。安装包见 Android 交接。
+
+## 2026-12-04 Android Phase 6 权限管理
+
+- 独立 Android 工程加入可信权限页的单项收回、撤销确认、账号隔离和同步详情。页面显示当前账号的持久队列、已知权限和冲突。出队但无签收证据时显示未知。
+- 单项收回在手机上立即生效。现有线上 narrow 表示保留集合，完整集合无法从手机版本的策略日志推导，跨端单项撤销还需要按目标资源处理的同步语义。整段撤销走原有同步路径。
+- Claude Code 使用 MiniMax M4、low 实现，固定 20 分钟检查后审查。Android 主机 532 项全部通过，调试 APK 已核验 v2 签名，安装文件与 SHA-256 见独立 Android 工程交接。本轮未装机。Phase 6 的有效期和冲突裁决后续接入。
+
+## 2026-12-04 Android Phase 6 本地任务入口
+
+- 原生 Android 工程新增用户可访问的「本地任务」，直接向设备配置的 HTTPS 模型运行。支持取消、结果和进程内历史。手机网络、控制面连接及模型配置各自显示。控制面未新增接口。
+- 本轮由 Claude Code 使用 MiniMax M4、`low` 交付，CLI 的用量明细显示 `MiniMax-M4`。主代理在合入前检查了并发取消、实际结果字段及调试版输入体验。
+- Android 主机 509 项通过。本机 HTTPS 联调跑通模型回包和取消在途请求，调试 APK 已通过签名校验。真机的任务界面与模型设置仍待验收。
+- Phase 6 的统一权限管理、冲突裁决与日常原生能力仍待后续。Phase 5B 的真机结论和 Phase 4 的延期项见下方原记录。
+
 ## 2026-12-03 控制面 Android 接入合入 next
 
 - `feat/android-worker` 上此前未提交的控制面改动已提交并快进合入 `next`：`0fa11ae`（Android 出站节点、记忆上下行、权限同步、控制台公钥登记，43 个文件、+9084/−171）与 `1c7873c`（验收驱动的 openssl 路径修复）。`next` 比 `origin/next` 领先 5 个提交（含本次交接文档提交），**尚未推送**。
 - 验证：`tsc --noEmit` 通过；8 个相关 spec 的 135 项通过；全量在工作树里 67 项失败，全部落在同环境 `next` 基线的失败集合内。该沙箱禁止派生子进程，所以失败数高于文档记录的 45。
 - openssl 修复：依次使用 `SA_ANDROID_ACCEPTANCE_OPENSSL`、PATH 里的 `openssl`、`%ProgramFiles%/Git/mingw64/bin/openssl.exe`；配置用 `SA_ANDROID_ACCEPTANCE_OPENSSL_CONF` 或 Git 自带的 `openssl.cnf`。已核对四个解析分支（覆盖、PATH、自带、都没有）和本机的解析结果；签证书一步需要 Tailnet 和手机，本轮未运行。
 - 只读审查留下 5 条未处理：SQLite 行的类型断言、`cancelSession` 遇 `androidProcessLost` 静默返回、`reconcileAndroidBoot` 浮动 Promise、`memory-key.tsx` 无 spec、`PHASE4-DECISIONS.zh-CN.md` 与 `ADR-A01.md` 的陈旧引用。
-- Android 工程已独立成仓库 `superagent-android`（首个提交 `754c823`，无远端）。线格式与 ADR 仍在本仓库的 `docs/roadmap/android-native/`。
+- Android 工程已独立成仓库 `superagent-android`，分支为 `main`，包含源码导入 `754c823` 和交接文档提交 `272e072`，当前无远端。线格式与 ADR 仍在本仓库的 `docs/roadmap/android-native/`。
 - 清理：删除 3 个旧 worktree（`superagent-p4-1`、`33b9f1`、`fabc15`）和 14 个阶段分支：12 个的提交与 `next` 上同标题提交逐行一致，另两个 `phase4/p4-5-migration` 从未有过提交。三个 worktree 里未提交的草稿（P4-5 的早期版本、p5-0 的记忆页重构）随删除消失，无法恢复。`phase5/p5-6` 仍被 worktree `superagent-phase5` 检出，未删。
 - 主检出区原有两项未动：`docs/roadmap/PHASE3_BASELINE.md` 的时间戳假修改、未跟踪的 `docs/P2_AUDIT.zh-CN.md`。
 
@@ -14,7 +44,11 @@
 
 - Android「记忆」页支持用户确认声明、复制安装公钥、提交外部观察处置记录。节点服务接管离线队列，重连按原意图 ID 对账与重试。控制台支持登记、撤销公钥并复用原有候选审核。用户全局候选等待人工审核。 [ADR-A03](docs/roadmap/android-native/ADR-A03.md)
 - 控制面按节点和当前 Project 授权提供版本一致的分页清单与正文批次。Android 增量拉取已审核记忆，按完整清单在同一 SQLite 事务更新正文和 FTS5 索引。同步后清单中缺失的内容从本机数据和索引删除。「已审核记忆」支持中文关键词离线检索。 [控制面下行](src/memory/memory-downlink.ts)
-- TypeScript 类型检查、构建与 13 个文件的 325 项定向测试通过。浏览器通过实际控制台验证公钥登记和撤销。Android 主机共 476 项通过，包含真实控制面本机 HTTPS 联调、候选回执丢失后恢复、人工审核、增量拉取、实际 FTS5 离线检索和删除后的对账。调试 APK v2 签名通过。真机上的 Keystore、实际网络和 Android 界面待验。Phase 4 定时器与服务自动重建的两项真机验收继续推后。
+- 开发轮的 TypeScript 类型检查、构建与 13 个文件的 325 项定向测试通过。浏览器验证公钥登记和撤销。Android 主机共 476 项通过，包含真实控制面本机 HTTPS 联调、回执丢失后恢复、人工审核、增量拉取、FTS5 检索和删除对账。控制面合入轮的验收结果见上节。
+- 一加 PJZ110 真机验收已走通声明确认、离线入队、Android Keystore 签名、控制面人工审核与手机下载。切到 USB 后，将同一候选及其原签名交给同一试验控制面，控制面只接收一条并在审核前返回空清单。审核后从手机取回的 SQLite 文件有 1 条正文和 1 条中文 FTS5 命中。
+- 续验时确认手机原库仍有记忆。USB 转发已断开且设备端口不可达时，用户在「已审核记忆」搜索「青竹」，确认命中原测试记忆。控制面永久删除后，同一旧快照的正文请求返回 HTTP 409；恢复 USB 转发后，真机同步到空清单，手机 SQLite 正文和 FTS5 命中都为 0，数据库文件内的测试正文也已清除。
+- 移动数据经 Tailscale 的真机复验通过。使用同一隔离控制面和证书，在 Windows 主机直接启动临时 8443 监听后，先用手机确认 TCP 通，再通过 ADB 切回原 Tailscale 节点配置。USB 转发已移除，ADB 记录蜂窝为默认网络且应用路由走 `tailscale0`。手机完成注册、候选上传、人工审核后的增量下载和删除对账。服务端仅接收 1 条新候选，旧意图返回 HTTP 410，删除后真机正文和 FTS5 命中均为 0。
+- 临时调试 APK 已卸载并用 ADB 确认移除。隔离控制面和临时监听已关闭。Windows 临时入站规则 `Superagent-Phase5B-Temporary` 仍启用，由用户侧管理。Phase 4 定时器与服务自动重建仍按原安排推后。
 
 ## 2026-12-03 Android Phase 5
 

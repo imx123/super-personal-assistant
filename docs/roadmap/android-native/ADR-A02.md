@@ -868,3 +868,9 @@ v1.4.1 §6.6 把这条禁令展开为**八条强制实现要求**。本 ADR 逐�
 - [ADR-A05：Android 工程的仓库布局](ADR-A05.md)
 - [SPIKE 准备说明](SPIKE_PREPARATION.md)
 - [授权](../../002-authorization.md) · [Phase 4 协作架构](../../022-phase4-coordination-architecture.zh-CN.md) · [节点协议](../../009-node-protocol.zh-CN.md) · [控制面内核](../../010-control-plane-kernel.zh-CN.md) · [Phase 5 三域记忆契约](../../023-phase5-memory-contract.zh-CN.md)
+
+### 9.3 2026-12-04 精确资源撤销
+
+权限同步 v1 增加操作 revoke_resource。resourceScope 必须只包含一个要撤销的准确资源名。服务端在当前会话的相同 capability / app / appGroup 上减去这一项，保留现有的其他资源和有效期。操作仍受节点归属、签名、设备序、显式前序变更和开放冲突检查约束。
+
+GET 权限状态时使用 exactResourceRevoke=1 获取这种增量。旧客户端仍可读取完整快照和原有增量。服务端响应通过 exactResourceRevoke 声明支持。新版手机遇到旧控制面时保留原待发记录，避免后发序号越过它。

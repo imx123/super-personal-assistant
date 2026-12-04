@@ -262,6 +262,53 @@ function memoryIngressStatus(code: string): number {
  * that is not there is a 404, and a request this door will not carry out as it was written is a 400. None of the three
  * says anything about the memories the device may not read.
  */
+/**
+ * The status a refused work intent is answered with.
+ *
+ * It follows the ingress of the memory candidates, because it is the same kind of door: a refusal that says the thing
+ * is not there is a 404, a refusal that says the caller may not do it is a 403, and a refusal that says the very same
+ * intent was already used for something else — or that the Router path itself refused the words — is a conflict. A
+ * Router that could not be reached at all is a 502, so the device knows to try again rather than to ask the person.
+ */
+function workIntentStatus(code: string): number {
+  if (code === 'node_unknown' || code === 'node_not_android' || code === 'key_unknown' || code === 'intent_not_found') {
+    return 404
+  }
+  if (code === 'intent_conflict' || code === 'key_revoked' || code === 'installation_retired' || code === 'router_refused') {
+    return 409
+  }
+  if (code === 'signature_invalid') return 403
+  if (code === 'router_failed') return 502
+  if (code === 'invalid_request') return 400
+  return 500
+}
+
+/**
+ * The status a refused decision about a permission conflict is answered with.
+ *
+ * It follows the other doors of a device. A refusal that says the thing is not there is a 404; a refusal that says the
+ * caller may not do it — a signature that does not hold, an object of another device, a side whose state is not known —
+ * is a 403; a view that changed, a branch list that is not the one of the conflict and a decision id that was already
+ * used for something else are conflicts, so the device reads the conflict again and asks the person again; and
+ * everything else is a request the control plane will not carry out as it was written.
+ */
+function permissionResolutionStatus(code: string): number {
+  if (code === 'node_unknown' || code === 'node_not_android' || code === 'key_unknown' || code === 'conflict_not_found'
+    || code === 'target_unknown') {
+    return 404
+  }
+  if (code === 'stale_conflict' || code === 'branch_mismatch' || code === 'resolution_conflict' || code === 'key_revoked'
+    || code === 'installation_retired') {
+    return 409
+  }
+  if (code === 'signature_invalid' || code === 'target_not_owned' || code === 'target_revoked'
+    || code === 'branch_not_selectable' || code === 'evidence_not_verifiable') {
+    return 403
+  }
+  if (code === 'invalid_request') return 400
+  return 500
+}
+
 function memoryDownlinkStatus(code: string): number {
   if (code === 'snapshot_changed') return 409
   if (code === 'memory_not_found' || code === 'node_not_android') return 404
@@ -710,6 +757,14 @@ export class ControlPlaneServer {
       if (method === 'GET' && permissionState) {
         return this.handlePermissionState(req, res, url, decodeURIComponent(permissionState[1]!))
       }
+      // The door a person hands their own decision about a permission conflict through. It is opened by the node's
+      // *own* connection credential and by nothing else, and the credential alone does not decide anything: the
+      // confirmation itself is signed by the key the operator registered for that installation, over a domain label of
+      // its own. The ordinary change door keeps refusing a record that claims to resolve a conflict.
+      const permissionResolutions = /^\/v1\/nodes\/([^/]+)\/permissions\/resolutions$/.exec(url.pathname)
+      if (method === 'POST' && permissionResolutions) {
+        return await this.handleNodePermissionResolution(req, res, decodeURIComponent(permissionResolutions[1]!))
+      }
       // The door a device sends its memory candidates through, and the door it asks about an intent of its own with.
       // Both are opened by the node's *own* connection credential and by nothing else: the operator's console token, the
       // viewer's token and a Session token open neither, and one device's credential opens another device's door and
@@ -723,6 +778,14 @@ export class ControlPlaneServer {
         return this.handleNodeMemoryIntent(req, res, decodeURIComponent(memoryIntent[1]!),
           decodeURIComponent(memoryIntent[2]!))
       }
+      // The question a device asks about what was decided about one intent of its own. It is the same door — the node's
+      // *own* connection credential and nothing else — and it is a read that hands out the state of a review and no
+      // text, no note, no id of a candidate and nothing about another device.
+      const memoryReview = /^\/v1\/nodes\/([^/]+)\/memory\/candidates\/([^/]+)\/review$/.exec(url.pathname)
+      if (method === 'GET' && memoryReview) {
+        return this.handleNodeMemoryReview(req, res, url, decodeURIComponent(memoryReview[1]!),
+          decodeURIComponent(memoryReview[2]!))
+      }
       // The door a device pulls the reviewed memories through: the manifest it reconciles against, and the bodies it
       // asks for. Both are opened by the node's *own* connection credential and by nothing else, exactly like the door
       // its candidates travel up through.
@@ -733,6 +796,19 @@ export class ControlPlaneServer {
       const memoryBodies = /^\/v1\/nodes\/([^/]+)\/memory\/bodies$/.exec(url.pathname)
       if (method === 'POST' && memoryBodies) {
         return await this.handleNodeMemoryBodies(req, res, decodeURIComponent(memoryBodies[1]!))
+      }
+      // The door a person hands their own words to the control plane through, and the door they ask about an intent of
+      // their own with. Both are opened by the node's *own* connection credential and by nothing else, exactly like the
+      // door its memory candidates travel up through — and the device bearer alone is not enough for either: the
+      // confirmation itself is signed by the key the operator registered for that installation.
+      const workIntents = /^\/v1\/nodes\/([^/]+)\/work-intents$/.exec(url.pathname)
+      if (method === 'POST' && workIntents) {
+        return await this.handleNodeWorkIntent(req, res, decodeURIComponent(workIntents[1]!))
+      }
+      const workIntent = /^\/v1\/nodes\/([^/]+)\/work-intents\/([^/]+)$/.exec(url.pathname)
+      if (method === 'GET' && workIntent) {
+        return this.handleNodeWorkIntentReceipt(req, res, decodeURIComponent(workIntent[1]!),
+          decodeURIComponent(workIntent[2]!))
       }
       // Authentication runs before routing, so a route added below can never forget the check. A viewer passes only for
       // the reads further down — every one of them is a `GET` — and every write is refused right here.
@@ -1041,6 +1117,18 @@ export class ControlPlaneServer {
       const candidate = result.candidate
       if (candidate === undefined) return json(res, 201, { duplicate: true })
       return json(res, 201, { candidate, duplicate: result.duplicate })
+    }
+
+    // The open conflicts of the permission domain and the receipts of the decisions the user made about them. It is a
+    // read for the operator's own governance: it hands out the same facts a device reads in its pull, it writes
+    // nothing, and it decides nothing — a conflict is decided by the person on the trusted screen of their phone and
+    // by nobody else. The trust entry the decisions lean on is the key registration right below.
+    const permissionStateRoute = /^\/v1\/console\/nodes\/([^/]+)\/permissions$/.exec(path)
+    if (method === 'GET' && permissionStateRoute !== null) {
+      const nodeId = decodeURIComponent(permissionStateRoute[1]!)
+      if (!this.control.nodeExists(nodeId)) throw new HttpError(404, 'There is no node of that id')
+      return json(res, 200, { nodeId, conflicts: this.control.permissionConflicts(),
+        resolutions: this.control.permissionResolutionReceipts() })
     }
 
     // The key an installation signs its user confirmations with. The operator registers it here and takes it away
@@ -1966,9 +2054,12 @@ export class ControlPlaneServer {
     const epoch = url.searchParams.get('epoch') ?? ''
     const known = url.searchParams.getAll('changeId')
     if (known.length > MAX_PERMISSION_CHANGES) throw new HttpError(400, 'Too many change ids')
+    // The opt-in of a device that speaks the restrict-only operation. A device that does not ask for it is never handed
+    // a record it cannot parse; a device that does is told in the answer that this control plane speaks it.
+    const exactResourceRevoke = url.searchParams.get('exactResourceRevoke') === '1'
     let answer: PermissionPullResponse
     try {
-      answer = this.control.pullPermissionState(nodeId, after, epoch, known)
+      answer = this.control.pullPermissionState(nodeId, after, epoch, known, exactResourceRevoke)
     } catch (error) {
       // The hub refuses a device that comes back with an epoch it used before: that is an old backup, and it may not
       // pull the state of the control plane under an epoch that is gone.
@@ -1976,6 +2067,28 @@ export class ControlPlaneServer {
       throw error
     }
     return json(res, 200, answer)
+  }
+
+  /**
+   * One decision a person made on their phone about one permission conflict.
+   *
+   * The door is opened by the device's own connection credential and by nothing else — the operator's console token,
+   * the viewer's token and a Session token are refused here, and one device's credential opens another device's door
+   * and not this one — and the credential alone decides nothing: the confirmation is signed by the key the operator
+   * registered for that installation, over a domain label of its own.
+   *
+   * The answer is the receipt of what really happened. A decision that is offered again is answered from the ledger
+   * instead of being applied twice, and a refusal never says whether a conflict of another device exists.
+   */
+  private async handleNodePermissionResolution(req: IncomingMessage, res: ServerResponse, nodeId: string): Promise<void> {
+    if ((req.method ?? 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed')
+    this.nodeOwner(req, nodeId)
+    const body = await readJson(req)
+    const outcome = this.control.submitPermissionConflictResolution(nodeId, body)
+    if (!outcome.ok) {
+      return json(res, permissionResolutionStatus(outcome.code), { code: outcome.code, error: outcome.reason })
+    }
+    return json(res, outcome.replayed ? 200 : 201, { ...outcome.receipt, replayed: outcome.replayed })
   }
 
   /**
@@ -2007,6 +2120,64 @@ export class ControlPlaneServer {
     this.nodeOwner(req, nodeId)
     const outcome = this.control.memoryIntentReceipt(nodeId, intentId)
     if (!outcome.ok) throw new HttpError(404, 'There is no such intent')
+    return json(res, 200, outcome.receipt)
+  }
+
+  /**
+   * The review of one intent of one device.
+   *
+   * The door is the door of the receipt: the node's *own* connection credential and nothing else opens it. The question
+   * names the installation that sent the intent, and an intent of another device, an intent of another installation of
+   * this device, an intent that was never given and a closed intent are all answered the same way, so the answer never
+   * says which of them it was.
+   *
+   * The answer is the state of the review and nothing else — `pending`, `approved`, `rejected` or `unknown`. It never
+   * carries the text of the candidate, the note of a reviewer, the id of a candidate or of a memory, and it never says
+   * that a candidate was received: a receipt is not a review.
+   */
+  private handleNodeMemoryReview(req: IncomingMessage, res: ServerResponse, url: URL, nodeId: string,
+    intentId: string): void {
+    this.nodeOwner(req, nodeId)
+    const installationId = url.searchParams.get('installationId') ?? ''
+    const outcome = this.control.memoryIntentReview(nodeId, intentId, installationId)
+    if (!outcome.ok) {
+      if (outcome.code === 'invalid_request') throw new HttpError(400, 'An intent id and an installation id are short names of their own')
+      throw new HttpError(404, 'There is no such intent')
+    }
+    return json(res, 200, outcome.review)
+  }
+
+  /**
+   * One intent a person typed on their phone and asked to hand to this control plane.
+   *
+   * The door is opened by the node's *own* connection credential and by nothing else — the operator's console token,
+   * the viewer's token and a Session token are refused here, and one device's credential opens another device's door
+   * and not this one — and the credential alone does not carry the words in: the confirmation is signed by the key the
+   * operator registered for that installation, over a domain label of its own.
+   *
+   * The answer is the receipt of what really happened: the control plane holds the intent, and how far it got in the
+   * Router's own durable data. It never carries the words back, never carries a Ticket, an Assignment or a Session of
+   * anybody, and an intent that is offered again is answered from the ledger instead of being delivered twice.
+   */
+  private async handleNodeWorkIntent(req: IncomingMessage, res: ServerResponse, nodeId: string): Promise<void> {
+    this.nodeOwner(req, nodeId)
+    const body = await readJson(req)
+    const outcome = await this.control.submitWorkIntentFromNode(nodeId, body)
+    if (!outcome.ok) return json(res, workIntentStatus(outcome.code), { code: outcome.code, error: outcome.reason })
+    return json(res, outcome.receipt.replayed ? 200 : 201, outcome.receipt)
+  }
+
+  /**
+   * The receipt of one work intent of one device.
+   *
+   * An intent of another device is not there and an intent that was never given is not there either: the answer does
+   * not say which of the two it was, so a known receipt never leaks to a node that does not own it. **Asking delivers
+   * nothing**: the state is read from the Router's durable rows, and no message, Session or Ticket is started by it.
+   */
+  private handleNodeWorkIntentReceipt(req: IncomingMessage, res: ServerResponse, nodeId: string, intentId: string): void {
+    this.nodeOwner(req, nodeId)
+    const outcome = this.control.workIntentReceipt(nodeId, intentId)
+    if (!outcome.ok) return json(res, workIntentStatus(outcome.code), { code: outcome.code, error: outcome.reason })
     return json(res, 200, outcome.receipt)
   }
 

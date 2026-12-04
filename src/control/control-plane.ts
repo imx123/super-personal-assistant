@@ -61,9 +61,12 @@ import { SingleNodeDispatch, type NodeDispatch } from './node-dispatch.ts'
 import { InboundReportDedup } from './inbound-report-dedup.ts'
 import { InboundWorkerReceipts, workerTerminalReceiptHash } from './inbound-worker-receipts.ts'
 import { PendingNodeStops } from './pending-stops.ts'
-import { MemoryIngressHub, type MemoryIngressKeyView, type MemoryIngressObservation, type MemoryIngressOutcome } from './memory-ingress.ts'
-import { PermissionSyncHub, type PermissionBatchResult, type PermissionPullResponse,
-  type PermissionSubmission } from './permission-sync.ts'
+import { MemoryIngressHub, type MemoryIngressKeyView, type MemoryIngressObservation, type MemoryIngressOutcome,
+  type MemoryIngressReviewOutcome } from './memory-ingress.ts'
+import { NodeWorkIntentHub, type NodeWorkIntentOutcome } from './work-intent-ingress.ts'
+import { PermissionSyncHub, type PermissionBatchResult, type PermissionConflict, type PermissionPullResponse,
+  type PermissionResolutionReceipt, type PermissionSubmission } from './permission-sync.ts'
+import { NodePermissionResolutionHub, type NodePermissionResolutionOutcome } from './permission-conflict-resolution.ts'
 import { decideNodeTokenExchange, type NodeTokenExchangeRequest } from './node-token-exchange.ts'
 import { SingleNodeResolver, assignmentEpochOf } from './node-resolver.ts'
 import { ReportCoordinator, CoordinationTargetUnavailableError, notificationStateOf, projectReportKindOf,
@@ -2094,6 +2097,23 @@ export class ControlPlane {
    */
   private readonly ingress: MemoryIngressHub
   /**
+   * The door a person hands their own words to the control plane through.
+   *
+   * It is the ingress of ADR-A02 §3.7.4: the ledger of the intents a phone confirmed on a trusted screen, and nothing
+   * else. It makes no Ticket and no Assignment — the words go to the very Router path a person in front of the console
+   * uses — and it asks the memory ingress's own key ledger whether the confirmation is really the person's.
+   */
+  private readonly workIntents: NodeWorkIntentHub
+  /**
+   * The door a person hands their own decision about a permission conflict through.
+   *
+   * It sits beside the permission sync hub and asks the memory ingress's own key ledger whether the confirmation is
+   * really the person's, so there is one rule about which key is in force and never two. The hub checks the conflict
+   * itself — its version, its branches and the owner of its object — and writes the receipt in the very transaction
+   * that changes the state.
+   */
+  private readonly permissionResolutions: NodePermissionResolutionHub
+  /**
    * The live state: the read-only projection of what this control plane holds right now.
    *
    * It lives in `src/memory/`, so the kernel only hands it the records to read; the scoping and the projection are the
@@ -2553,6 +2573,48 @@ export class ControlPlane {
         submitCandidate: request => this.memory.submit(request),
       }, error => {
         process.stderr.write(`superagent control-plane memory ingress write failed: ${messageOf(error)}\n`)
+      })
+      // The door a person hands their own words to the control plane through. It sits beside the memory ingress and
+      // asks that ingress's own key ledger whether a confirmation is really the person's, so there is one rule about
+      // which key is in force and never two. The words go to the approved Router path under a stable id of their own,
+      // and a read of an intent's state looks at the Router's durable rows and starts nothing.
+      this.workIntents = new NodeWorkIntentHub(this.store, {
+        now: () => this.now(),
+        nodeExists: nodeId => this.dispatch.portFor(nodeId) !== undefined,
+        isAndroidNode: nodeId => this.nodeIsAndroid(nodeId),
+        verify: (nodeId, input) => this.ingress.verifyUserConfirmation(nodeId, input),
+        deliver: async (text, routerId) => {
+          try {
+            await this.sendToRouter(text, [], undefined, { id: routerId })
+            return { ok: true }
+          } catch (error) {
+            // A refusal of the Router's own path — the queue is full, the Router was stopped, the id already names
+            // other words — is the Router's answer and delivers nothing new; anything else is a failure to retry.
+            if (error instanceof OperatorError) return { ok: false, code: 'router_refused', reason: error.message }
+            process.stderr.write(`superagent control-plane work intent delivery failed: ${messageOf(error)}\n`)
+            return { ok: false, code: 'router_failed', reason: 'The Router could not take the words' }
+          }
+        },
+        read: routerId => {
+          const message = this.consoleStore.routerMessage(`router-msg-${routerId}`)
+          const claim = this.consoleStore.fastRoute(`router-req-${routerId}`)
+          return {
+            ...(message === undefined ? {} : { message: { state: message.state } }),
+            ...(claim === undefined ? {} : { claim: { claimed: isClaimedOutcome(claim.outcome), stage: claim.stage,
+              ticketId: claim.ticketId } }),
+          }
+        },
+      }, error => {
+        process.stderr.write(`superagent control-plane work intent write failed: ${messageOf(error)}\n`)
+      })
+      // The door a person hands their own decision about a permission conflict through. It owns no table: the ledger
+      // of the decisions and their receipts are the permission hub's, and this door only decides whether a request may
+      // reach it at all — the device, the closed schema, the kind of evidence and the signature of the installation.
+      this.permissionResolutions = new NodePermissionResolutionHub({
+        nodeExists: nodeId => this.dispatch.portFor(nodeId) !== undefined,
+        isAndroidNode: nodeId => this.nodeIsAndroid(nodeId),
+        verify: (nodeId, input) => this.ingress.verifyUserConfirmation(nodeId, input),
+        resolve: (nodeId, input, digest) => this.permissions.resolve(nodeId, input, digest),
       })
       // The retriever: the ranked recall of the memories the service holds. It reads the same file and writes nothing; the
       // keyword index beside the memories is created here and kept in step by the triggers of the memory table itself.
@@ -6001,6 +6063,11 @@ export class ControlPlane {
     return this.dispatch.nodeOfCredential(presented)
   }
 
+  /** Whether this control plane holds a node of that id at all. A read that hands out nothing else. */
+  nodeExists(nodeId: string): boolean {
+    return this.dispatch.portFor(nodeId) !== undefined
+  }
+
   /**
    * Take the permission changes one device sends.
    *
@@ -6019,9 +6086,40 @@ export class ControlPlane {
    *
    * The pull is the reconciliation: it hands out the whole state, the changes since the cursor of the device and every
    * open conflict. A conflict is in the answer whatever the cursor is, so an old cursor can never step over one.
+   *
+   * `exactResourceRevoke` is the opt-in of a device that speaks the restrict-only `revoke_resource` operation: only such
+   * a device is handed the increments of that operation, and an old device keeps receiving the old operations, the whole
+   * state, the cursor and the confirmations exactly as before.
    */
-  pullPermissionState(deviceId: string, after: number, epoch: string, known?: readonly string[]): PermissionPullResponse {
-    return this.permissions.pull(deviceId, after, epoch, known)
+  pullPermissionState(deviceId: string, after: number, epoch: string, known?: readonly string[],
+    exactResourceRevoke = false): PermissionPullResponse {
+    return this.permissions.pull(deviceId, after, epoch, known, exactResourceRevoke)
+  }
+
+  /**
+   * Take the decision one person made on their phone about one permission conflict.
+   *
+   * The device has already proved which device it is with its own connection credential, and the door checks the
+   * evidence of the decision against the key the operator registered for that installation. The answer is the receipt
+   * of what really happened, written by the hub in the same transaction as the state.
+   */
+  submitPermissionConflictResolution(nodeId: string, body: unknown): NodePermissionResolutionOutcome {
+    return this.permissionResolutions.submit(nodeId, body)
+  }
+
+  /**
+   * The open conflicts of the permission domain, with the real state of each side where it is known.
+   *
+   * A read for the operator. It writes nothing and it hands out no secret: a conflict carries the same facts a pull
+   * hands to a device.
+   */
+  permissionConflicts(): readonly PermissionConflict[] {
+    return this.permissions.openConflicts()
+  }
+
+  /** The receipts of the decisions the user made about conflicts, newest first and bounded. A read that writes nothing. */
+  permissionResolutionReceipts(): readonly PermissionResolutionReceipt[] {
+    return this.permissions.resolutionReceipts()
   }
 
   /**
@@ -8446,12 +8544,16 @@ export class ControlPlane {
    * and the control plane is the only one that may hand it to the node. The tools the Mandate does not govern — the
    * Session's own report and coordination tools — stay available, exactly as the old plugin's own worker path keeps them.
    */
-  private workerProfileFor(assignmentId: string, ticketId: string): RoleProfile {
+  private workerProfileFor(assignmentId: string, ticketId: string, backendId: string): RoleProfile {
     const ticket = this.ticketOfAssignment(assignmentId) ?? this.store.tickets.get(ticketId)
     const narrowed = ticket?.mandate.allowTools
-    if (narrowed === undefined || narrowed.length === 0) return WORKER_PROFILE
-    const effective = WORKER_PROFILE.tools.filter(name => !WORK_TOOLS.includes(name) || narrowed.includes(name))
-    return { ...WORKER_PROFILE, mandateTools: effective }
+    const phoneTools = backendId === ANDROID_BACKEND_ID ? ['phone_observe', 'phone_act'] : []
+    const tools = phoneTools.length ? [...WORKER_PROFILE.tools, ...phoneTools] : WORKER_PROFILE.tools
+    if (narrowed === undefined || narrowed.length === 0) {
+      return phoneTools.length ? { ...WORKER_PROFILE, tools, mandateTools: tools } : WORKER_PROFILE
+    }
+    const effective = tools.filter(name => !(WORK_TOOLS.includes(name) || phoneTools.includes(name)) || narrowed.includes(name))
+    return { ...WORKER_PROFILE, tools, mandateTools: effective }
   }
 
   /**
@@ -8610,7 +8712,7 @@ export class ControlPlane {
       // machines do not share a file system, so the node resolves the key against its own root.
       await this.send(target.nodeId, { ...this.base(createKey, target.nodeId), type: 'worker.create', sessionId,
         projectId: workspaceId, assignmentId, ticketId, workspace: path,
-        profile: this.workerProfileFor(assignmentId, ticketId),
+        profile: this.workerProfileFor(assignmentId, ticketId, target.backendId),
         sessionToken: token, prompt: brief.message,
         ...(target.logicalWorkspaceKey === '' ? {} : { logicalWorkspaceKey: target.logicalWorkspaceKey }),
         backendId: target.backendId, generations })
@@ -11003,6 +11105,52 @@ export class ControlPlane {
    */
   memoryIntentReceipt(nodeId: string, intentId: string): MemoryIngressOutcome {
     return this.ingress.receiptOf(nodeId, intentId)
+  }
+
+  /**
+   * The review of one intent of one device.
+   *
+   * The receipt says that a candidate was received; this says what was decided about it, and it says `unknown` when
+   * this control plane cannot say. The device has already proved which device it is, and the question names the
+   * installation that sent the intent.
+   */
+  memoryIntentReview(nodeId: string, intentId: string, installationId: string): MemoryIngressReviewOutcome {
+    return this.ingress.reviewOf(nodeId, intentId, installationId)
+  }
+
+  // ─── the door a person hands their own words to the control plane through ─────────────────────────────────────
+
+  /**
+   * One intent a person typed on their phone and asked to hand to this control plane.
+   *
+   * The device has already proved which device it is: the credential it presented named it. The hub then checks the
+   * evidence of the confirmation against the key the operator registered for that installation — the very ledger the
+   * memory ingress uses — and hands the person's own words, unchanged, to the approved Router path under a stable id
+   * derived from the node and the intent's UUID. **No model writes these words, no node dispatch does, and no ADB
+   * command can**: the signature is made on a trusted screen of the app, and nothing else may produce one.
+   *
+   * A repeated intent is answered with the receipt of what really happened and is never delivered a second time.
+   */
+  async submitWorkIntentFromNode(nodeId: string, body: unknown): Promise<NodeWorkIntentOutcome> {
+    const outcome = await this.workIntents.submit(nodeId, body)
+    if (!outcome.ok || outcome.receipt.replayed) return outcome
+    // The trail says that a device handed words in and never says what they were: the person's words are written down
+    // once, in the Router's own queue, and not a second time in the console's log.
+    this.audit.record({ actor: 'system', kind: 'session', action: 'work-intent', targetKind: 'router-request',
+      targetId: outcome.receipt.requestId, detail: `设备 ${nodeId} 提交了一条待办意图（${outcome.receipt.intentId}）。` })
+    return outcome
+  }
+
+  /**
+   * The receipt of one work intent of one device.
+   *
+   * An intent of another device is not there, and an intent that was never given is not there either: the answer does
+   * not say which of the two it was, so a known receipt never leaks to a node that does not own it. **The read
+   * delivers nothing**: it looks at the ledger and at the Router's durable rows, and no message, Session or Ticket is
+   * started by asking.
+   */
+  workIntentReceipt(nodeId: string, intentId: string): NodeWorkIntentOutcome {
+    return this.workIntents.receiptOf(nodeId, intentId)
   }
 
   // ─── the door a device pulls the reviewed memories through ───────────────────────────────────────────────────

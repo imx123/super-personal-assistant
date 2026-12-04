@@ -63,11 +63,23 @@ export const MAX_PERMISSION_CHANGES = 256
 const MAX_CHAIN = 32
 /** How many entries of the log are kept for the distribution to be read from. */
 const MAX_LOG = 1000
+/** How many grants one saved side of a conflict may carry; a side that carries more is not selectable. */
+const MAX_BRANCH_GRANTS = 64
+/** How many receipts of resolutions one pull hands out. */
+const MAX_RESOLUTIONS = 64
 /** How many confirmed change ids one pull hands out. */
 const MAX_CONFIRMED = 500
 
-/** What a change does. */
-export type PermissionOperation = 'grant' | 'expand' | 'narrow' | 'revoke' | 'change_scope' | 'change_expiry'
+/**
+ * What a change does.
+ *
+ * `revoke_resource` is the **restrict-only** operation of a single exact resource: it subtracts one named resource from
+ * the reach of one existing grant and touches nothing else — not another resource, not another capability, not another
+ * session, not the expiry, not the role and not the Assignment. It is not a narrow: it never asks the control plane to
+ * hold a retain-list, and a control plane that never saw the whole reach of a grant may still apply it.
+ */
+export type PermissionOperation =
+  | 'grant' | 'expand' | 'narrow' | 'revoke' | 'change_scope' | 'change_expiry' | 'revoke_resource'
 
 /** The kinds of evidence that a change was made by the user's own hand. */
 export type PermissionEvidenceType = 'ui_interaction_session' | 'system_authentication'
@@ -231,10 +243,75 @@ export interface PermissionConflictBranch {
   readonly capability: string
   readonly app?: string
   readonly appGroup?: string
+  /** The operand of the change, never the state of this side: a historical `expand` / `narrow` names its parameters. */
   readonly resourceScope: readonly string[]
   readonly expiry?: string
   readonly createdAt: string
+  /**
+   * The state the whole object would be in if this side won.
+   *
+   * A conflict written by this build carries it for both sides. A conflict of an earlier build carries none, and the
+   * hub then computes it from the chain of the object and the record of the change when — and only when — that is
+   * provably the same state. A side whose state is not known is not selectable.
+   */
+  readonly effectiveAfter?: readonly PermissionGrant[]
+  /** Whether the user may choose this side. */
+  readonly selectable?: boolean
+  /** The stable code that says why a side may not be chosen. */
+  readonly unselectableReason?: string
 }
+
+/** What the user may decide about one conflict: one of the two sides, or the stricter state that is in force. */
+export type PermissionConflictChoice = 'branch_a' | 'branch_b' | 'keep_stricter'
+
+/** The choices a decision may carry; the list is closed. */
+export const PERMISSION_CONFLICT_CHOICES: readonly PermissionConflictChoice[] = ['branch_a', 'branch_b', 'keep_stricter']
+
+/** The receipt of one decision of the user about one conflict. */
+export interface PermissionResolutionReceipt {
+  /** The stable identity of the decision; a retry of the same decision carries the same one. */
+  readonly resolutionId: string
+  readonly conflictId: string
+  readonly scopeKey: string
+  readonly choice: PermissionConflictChoice
+  /** Every branch of the conflict, sorted, exactly as the decision was bound to them. */
+  readonly branchChangeIds: readonly string[]
+  /** The converged version the decision was written at. */
+  readonly revision: number
+  /** What is in force for the object after the decision. */
+  readonly effective: readonly PermissionGrant[]
+  /** When the control plane wrote the decision down. */
+  readonly at: string
+}
+
+/** The decision of the user, as the trusted door hands it to the hub. */
+export interface PermissionResolutionInput {
+  readonly resolutionId: string
+  readonly conflictId: string
+  readonly scopeKey: string
+  /** The version of the conflict the user saw. */
+  readonly revision: number
+  /** Every branch of the conflict, sorted. */
+  readonly branchChangeIds: readonly string[]
+  readonly choice: PermissionConflictChoice
+}
+
+/** Why a decision was refused. */
+export type PermissionResolutionCode =
+  | 'invalid_request'
+  | 'conflict_not_found'
+  | 'stale_conflict'
+  | 'branch_mismatch'
+  | 'branch_not_selectable'
+  | 'target_unknown'
+  | 'target_not_owned'
+  | 'target_revoked'
+  | 'resolution_conflict'
+
+/** The answer of the hub to one decision. */
+export type PermissionResolutionOutcome =
+  | { readonly ok: true; readonly receipt: PermissionResolutionReceipt; readonly replayed: boolean }
+  | { readonly ok: false; readonly code: PermissionResolutionCode; readonly reason: string }
 
 /** A fork on one permission object, waiting for the user. */
 export interface PermissionConflict {
@@ -336,10 +413,24 @@ export interface PermissionPullResponse {
   readonly changes: readonly { readonly revision: number; readonly change: PermissionChangeRecord }[]
   /** Every open conflict, whatever the cursor is: a conflict is never missed by an old cursor. */
   readonly conflicts: readonly PermissionConflict[]
+  /**
+   * The receipts of the decisions the user made, newest first and bounded.
+   *
+   * A device that missed the answer of its own decision reads here what really became of it. A reader of an earlier
+   * build does not know this field and ignores it, exactly as it ignores every other field it does not read.
+   */
+  readonly resolutions?: readonly PermissionResolutionReceipt[]
   /** The change ids the control plane has confirmed. */
   readonly confirmedChangeIds: readonly string[]
   /** Whether the log dropped entries the device has not seen. */
   readonly gap?: boolean
+  /**
+   * Whether this control plane speaks the restrict-only `revoke_resource` operation.
+   *
+   * A control plane of an earlier build does not name it, so a device that reads an answer without this field must read
+   * it as `false` and must keep a change of that operation in its own durable queue instead of sending it.
+   */
+  readonly exactResourceRevoke: boolean
 }
 
 /** One change as a device sends it: the record and the signature of it. */
@@ -408,7 +499,7 @@ function sameFields(value: Record<string, unknown>, fields: readonly string[]): 
 }
 
 const OPERATIONS: readonly PermissionOperation[] =
-  ['grant', 'expand', 'narrow', 'revoke', 'change_scope', 'change_expiry']
+  ['grant', 'expand', 'narrow', 'revoke', 'change_scope', 'change_expiry', 'revoke_resource']
 const EVIDENCES: readonly PermissionEvidenceType[] = ['ui_interaction_session', 'system_authentication']
 const SYNC_STATUSES: readonly PermissionClaimedStatus[] =
   ['applied_local_pending_sync', 'synced', 'conflict_pending_user', 'sync_blocked']
@@ -581,6 +672,24 @@ export function decodePermissionChange(value: unknown): PermissionDecoded<Permis
       branchChangeIds.push(branch)
     }
     resolves = { conflictId, branchChangeIds }
+  }
+  // The restrict-only operation subtracts one exact resource and nothing else, so the record may not smuggle any other
+  // meaning along: it names exactly one resource, it carries no expiry, it resolves no conflict and it is not about the
+  // user as a whole. The `app` and `appGroup` it may carry are part of the grant key it acts on — they narrow the object
+  // the subtraction reaches, they never widen it.
+  if (operation === 'revoke_resource') {
+    if (resources.length !== 1) {
+      return { ok: false, code: 'invalid_record', error: 'A revoke of one resource names exactly one resource' }
+    }
+    if (value.expiry !== undefined) {
+      return { ok: false, code: 'invalid_record', error: 'A revoke of one resource carries no expiry' }
+    }
+    if (resolves !== undefined) {
+      return { ok: false, code: 'invalid_record', error: 'A revoke of one resource resolves no conflict' }
+    }
+    if (scope.value.kind === 'global') {
+      return { ok: false, code: 'invalid_record', error: 'A revoke of one resource is not about the user as a whole' }
+    }
   }
   return {
     ok: true,
@@ -760,6 +869,18 @@ function applyOperation(state: readonly PermissionGrant[], record: PermissionCha
     }
     case 'revoke':
       return { ok: true, state: rest }
+    case 'revoke_resource': {
+      // Restrict-only, and idempotent: a grant that is not there, or a resource that is not in the reach of the grant
+      // that is there, leaves the state exactly as it was. Only the one resource the user named is subtracted — the
+      // other resources, the expiry, the other grants and the other objects are not read and not written.
+      const resource = record.resourceScope[0]!
+      if (current === undefined || !current.resourceScope.includes(resource)) return { ok: true, state: [...state] }
+      const scope = current.resourceScope.filter(entry => entry !== resource)
+      // A grant that reaches nothing any more is no grant at all: it is dropped the way a narrow that leaves nothing
+      // drops it, so the state never carries a reach that no device can prove.
+      if (scope.length === 0) return { ok: true, state: rest }
+      return { ok: true, state: [...rest, { ...current, resourceScope: scope }] }
+    }
     case 'change_scope': {
       if (current === undefined) return { ok: false, error: 'There is no grant of that capability to change' }
       return { ok: true, state: [...rest, { ...current, resourceScope: [...record.resourceScope] }] }
@@ -818,14 +939,39 @@ function applyWithoutBase(head: readonly PermissionGrant[], record: PermissionCh
 }
 
 /**
+ * The ledger of the decisions the user made about conflicts.
+ *
+ * It lives in the control plane's own file, beside the permission records the decisions are about, so one snapshot of
+ * that file takes a receipt and the state it describes together. It keeps no signature and no key: the evidence of a
+ * decision was checked by the trusted door and is not written down a second time.
+ */
+const RESOLUTION_SCHEMA = `
+CREATE TABLE IF NOT EXISTS permission_conflict_resolutions (
+  node_id TEXT NOT NULL,
+  resolution_id TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  conflict_id TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  receipt TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (node_id, resolution_id)
+);
+CREATE INDEX IF NOT EXISTS permission_conflict_resolutions_revision ON permission_conflict_resolutions(revision);
+`
+
+/**
  * The permission sync hub of one control plane.
  *
- * It owns the convergence state of the permission domain, the ledger of the changes that were accepted and the cursor of
- * every device. It holds no state of its own beyond that: everything it knows is in the control plane's own database,
- * so a restart of the control plane finds the very same convergence state.
+ * It owns the convergence state of the permission domain, the ledger of the changes that were accepted, the ledger of
+ * the decisions the user made about conflicts and the cursor of every device. It holds no state of its own beyond
+ * that: everything it knows is in the control plane's own database, so a restart of the control plane finds the very
+ * same convergence state.
  */
 export class PermissionSyncHub {
-  constructor(private readonly store: Store, private readonly host: PermissionSyncHost) {}
+  constructor(private readonly store: Store, private readonly host: PermissionSyncHost) {
+    this.store.db.exec(RESOLUTION_SCHEMA)
+  }
 
   /** The converged version of the whole permission domain. */
   revision(): number {
@@ -872,7 +1018,8 @@ export class PermissionSyncHub {
    * The pull is the reconciliation: it hands out the whole state, the changes since the cursor of the device and every
    * open conflict. A conflict is always in the answer, whatever the cursor is, so an old cursor can never step over one.
    */
-  pull(deviceId: string, after: number, epoch: string, known: readonly string[] = []): PermissionPullResponse {
+  pull(deviceId: string, after: number, epoch: string, known: readonly string[] = [],
+    exactResourceRevoke = false): PermissionPullResponse {
     if (identifier(epoch) === undefined) {
       throw new PermissionSyncError(400, 'invalid_record', 'The request must name a valid installation epoch')
     }
@@ -888,7 +1035,7 @@ export class PermissionSyncHub {
     if (!newInstallation && device.sequenceRegressed) {
       throw new PermissionSyncError(409, 'device_sequence_regression', 'Use a new installation epoch before reconciling')
     }
-    const answer = this.answer(after, known, epoch, newInstallation ? 0 : device.lastDeviceSeq)
+    const answer = this.answer(after, known, epoch, newInstallation ? 0 : device.lastDeviceSeq, exactResourceRevoke)
     const revision = answer.revision
     if (newInstallation) {
       this.writeDevice({ deviceId, installationEpoch: epoch, epochs: [...(device?.epochs ?? []), epoch],
@@ -900,7 +1047,8 @@ export class PermissionSyncHub {
   }
 
   /** The answer to a pull, without touching the state of the device that asked. */
-  private answer(after: number, known: readonly string[], installationEpoch: string, lastDeviceSeq: number): PermissionPullResponse {
+  private answer(after: number, known: readonly string[], installationEpoch: string, lastDeviceSeq: number,
+    exactResourceRevoke = false): PermissionPullResponse {
     const revision = this.revision()
     const byScope = new Map<string, PermissionScopeView>()
     for (const key of this.store.keys(KV.control.permission.scope)) {
@@ -919,13 +1067,17 @@ export class PermissionSyncHub {
       const entry = this.store.get(key)
       if (entry === undefined) continue
       if (entry.revision <= after || entry.kind !== 'change' || entry.change === undefined) continue
+      // A device that did not opt in is never handed a record it cannot parse: the increments of the restrict-only
+      // operation stay out of its answer. It still gets the whole state, the cursor and the confirmations, so nothing
+      // of the old contract is taken away from it.
+      if (!exactResourceRevoke && entry.change.operation === 'revoke_resource') continue
       changes.push({ revision: entry.revision, change: entry.change })
     }
     changes.sort((left, right) => left.revision - right.revision)
     const conflicts: PermissionConflict[] = []
     for (const key of this.store.keys(KV.control.permission.conflict)) {
       const conflict = this.store.get(key)
-      if (conflict !== undefined) conflicts.push(conflict)
+      if (conflict !== undefined) conflicts.push(this.enrichConflict(conflict, key.slice(KV.control.permission.conflict.prefix.length)))
     }
     conflicts.sort((left, right) => left.revision - right.revision)
     const confirmed = this.store.keys(KV.control.permission.ledger)
@@ -940,8 +1092,221 @@ export class PermissionSyncHub {
     const requested = known.filter(id => identifier(id) !== undefined
       && this.store.get(KV.control.permission.ledger(id)) !== undefined)
     return { installationEpoch, lastDeviceSeq, revision, after, scopes, changes, conflicts,
+      resolutions: this.resolutionReceipts(),
       confirmedChangeIds: [...new Set([...confirmed, ...requested])],
-      ...(gap ? { gap: true } : {}) }
+      ...(gap ? { gap: true } : {}), exactResourceRevoke: true }
+  }
+
+  /**
+   * Every open conflict, with the real state of each side where it is known.
+   *
+   * A read for the operator and for a device that wants to show the fork. It writes nothing.
+   */
+  openConflicts(): readonly PermissionConflict[] {
+    const conflicts: PermissionConflict[] = []
+    for (const key of this.store.keys(KV.control.permission.conflict)) {
+      const conflict = this.store.get(key)
+      if (conflict !== undefined) conflicts.push(this.enrichConflict(conflict, key.slice(KV.control.permission.conflict.prefix.length)))
+    }
+    return conflicts.sort((left, right) => left.revision - right.revision)
+  }
+
+  /** The receipts of the decisions the user made, newest first and bounded. A read that writes nothing. */
+  resolutionReceipts(): readonly PermissionResolutionReceipt[] {
+    const rows = this.store.db.prepare(
+      'SELECT receipt FROM permission_conflict_resolutions ORDER BY revision DESC, resolution_id DESC LIMIT ?')
+      .all(MAX_RESOLUTIONS) as readonly Record<string, unknown>[]
+    const receipts: PermissionResolutionReceipt[] = []
+    for (const row of rows) {
+      const receipt = decodeReceipt(String(row.receipt ?? ''))
+      if (receipt !== undefined) receipts.push(receipt)
+    }
+    return receipts
+  }
+
+  /**
+   * Complete a conflict with the real state of each side.
+   *
+   * A conflict this build wrote already carries both sides. A conflict of an earlier build carries only the operands of
+   * the changes, and those operands are **not** a state: an `expand` names the resources it added and a `narrow` names
+   * the retain-list it was given, and neither of them is what the object would be in if that side won. The state of
+   * such a side is therefore computed from the chain of the object and the record of the change, and only when both are
+   * there and the computation is the very one the fork was made with. A side whose state cannot be computed that way
+   * is marked as not selectable, so it can never be chosen by mistake.
+   */
+  private enrichConflict(conflict: PermissionConflict, objectKey: string): PermissionConflict {
+    if (conflict.branches.every(branch => branch.effectiveAfter !== undefined || branch.unselectableReason !== undefined)) {
+      return conflict
+    }
+    const scope = this.store.get(KV.control.permission.scope(objectKey))
+    const branches = conflict.branches.map(branch => {
+      if (branch.effectiveAfter !== undefined || branch.unselectableReason !== undefined) return branch
+      const computed = scope === undefined ? { reason: 'object-state-unknown' } : this.branchState(conflict, branch, scope, objectKey)
+      return computed.state === undefined
+        ? { ...branch, selectable: false, unselectableReason: computed.reason ?? 'state-unknown' }
+        : { ...branch, effectiveAfter: computed.state, selectable: true }
+    })
+    return { ...conflict, branches }
+  }
+
+  /** The state one side of a conflict would leave behind, or the reason why it is not known. */
+  private branchState(conflict: PermissionConflict, branch: PermissionConflictBranch, scope: PermissionScopeState,
+    objectKey: string): { state?: readonly PermissionGrant[]; reason?: string } {
+    // The side that was applied last before the fork is the head of the chain: its state is the state the chain
+    // remembers, and nothing was applied to the object while the conflict was open.
+    const head = scope.chain.at(-1)
+    if (head !== undefined && head.changeId === branch.changeId) {
+      return withinBranchBounds(head.effectiveAfter) ? { state: head.effectiveAfter } : { reason: 'state-too-large' }
+    }
+    const record = this.store.get(KV.control.permission.change(branch.changeId))
+    if (record === undefined) return { reason: 'record-unavailable' }
+    if (permissionObjectKey(record) !== objectKey) return { reason: 'record-of-another-object' }
+    const base = this.stateAt(scope, conflict.baseRevision)
+    if (base === undefined) return { reason: 'base-state-unknown' }
+    const applied = applyOperation(base, record)
+    if (!applied.ok) return { reason: 'state-not-computable' }
+    return withinBranchBounds(applied.state) ? { state: applied.state } : { reason: 'state-too-large' }
+  }
+
+  /**
+   * Write down the decision the user made about one conflict.
+   *
+   * **The decision is bound to the very conflict the user saw.** The conflict has to be open on the object the request
+   * names, at the version the request names, with exactly the branches the request names; a version that moved or a
+   * branch that is not the one is a refusal and writes nothing. A side whose state is not known may not be chosen: only
+   * the stricter state that is in force can then be kept.
+   *
+   * **A retry of the same decision is the same fact.** The decision carries a stable identity, and the ledger answers a
+   * second offer of that identity with the receipt of the first one; the same identity with other content is a conflict
+   * of the record and writes nothing.
+   *
+   * **The decision reaches one object and nothing else.** The chosen state is read for the one grant the conflict is
+   * about; every other object, capability, scope, role, Ticket, Mandate and generation is neither read nor written. The
+   * owner of the object is checked again here, because the decision gives the object what one side holds.
+   */
+  resolve(deviceId: string, input: PermissionResolutionInput, digest: string): PermissionResolutionOutcome {
+    const resolutionId = identifier(input.resolutionId)
+    const conflictId = identifier(input.conflictId)
+    if (resolutionId === undefined || conflictId === undefined || typeof input.scopeKey !== 'string'
+      || input.scopeKey === '' || input.scopeKey.length > 512 || !Number.isSafeInteger(input.revision)
+      || !PERMISSION_CONFLICT_CHOICES.includes(input.choice) || !Array.isArray(input.branchChangeIds)
+      || input.branchChangeIds.some(id => identifier(id) === undefined) || typeof digest !== 'string' || digest === '') {
+      return resolutionRefused('invalid_request', 'The decision does not name a conflict, a version and a choice')
+    }
+    // A decision that was written down before is answered from the ledger and is never applied twice.
+    const recorded = this.store.db.prepare(
+      'SELECT digest, receipt FROM permission_conflict_resolutions WHERE node_id = ? AND resolution_id = ?')
+      .get(deviceId, resolutionId) as Record<string, unknown> | undefined
+    if (recorded !== undefined) {
+      if (String(recorded.digest ?? '') !== digest) {
+        return resolutionRefused('resolution_conflict', 'That decision was already made with other content')
+      }
+      const receipt = decodeReceipt(String(recorded.receipt ?? ''))
+      if (receipt === undefined) return resolutionRefused('invalid_request', 'The receipt of that decision cannot be read')
+      return { ok: true, receipt, replayed: true }
+    }
+    // The conflict itself: it has to be the conflict of the object the request names.
+    const found: { key: string; conflict: PermissionConflict }[] = []
+    for (const key of this.store.keys(KV.control.permission.conflict)) {
+      const stored = this.store.get(key)
+      if (stored !== undefined && stored.conflictId === conflictId && stored.scopeKey === input.scopeKey) {
+        found.push({ key: key.slice(KV.control.permission.conflict.prefix.length), conflict: stored })
+      }
+    }
+    if (found.length !== 1) {
+      return resolutionRefused('conflict_not_found', 'There is no open conflict of that id on that object')
+    }
+    const { key: objectKey, conflict } = found[0]!
+    if (conflict.revision !== input.revision) {
+      return resolutionRefused('stale_conflict', 'The conflict is not at the version the decision was made on')
+    }
+    const sorted = conflict.branches.map(branch => branch.changeId).sort()
+    if (sorted.length !== 2 || sorted.join('\n') !== [...input.branchChangeIds].sort().join('\n')) {
+      return resolutionRefused('branch_mismatch', 'The decision does not name exactly the branches of that conflict')
+    }
+    const scope = this.store.get(KV.control.permission.scope(objectKey))
+    if (scope === undefined) {
+      return resolutionRefused('conflict_not_found', 'The object of that conflict is not there any more')
+    }
+    const owner = this.verifyResolutionOwner(deviceId, scope.scope)
+    if (owner !== undefined) return owner
+    const enriched = this.enrichConflict(conflict, objectKey)
+    let effective: readonly PermissionGrant[]
+    if (input.choice === 'keep_stricter') {
+      effective = conflict.effective
+    } else {
+      const branch = enriched.branches.find(entry => entry.changeId === (input.choice === 'branch_a' ? sorted[0] : sorted[1]))
+      if (branch === undefined || branch.effectiveAfter === undefined || branch.selectable !== true) {
+        return resolutionRefused('branch_not_selectable',
+          'The state of that side is not known, so it may not be chosen; only the stricter state can be kept')
+      }
+      // Only the one grant the conflict is about is taken from the chosen side.
+      const objectGrantKey = objectGrantKeyOf(objectKey)
+      const chosen = branch.effectiveAfter.find(grant => grantKey(grant) === objectGrantKey)
+      const rest = scope.effective.filter(grant => grantKey(grant) !== objectGrantKey)
+      effective = chosen === undefined ? rest : [...rest, chosen]
+    }
+    const revision = this.revision() + 1
+    const receipt: PermissionResolutionReceipt = {
+      resolutionId, conflictId, scopeKey: scope.scopeKey, choice: input.choice, branchChangeIds: sorted,
+      revision, effective, at: this.host.now(),
+    }
+    const device = this.store.get(KV.control.permission.device(deviceId))
+    const chain = [...scope.chain, { changeId: `permission-resolution-${resolutionId}`, deviceId,
+      installationEpoch: device?.installationEpoch ?? '', deviceSeq: device?.lastDeviceSeq ?? 0,
+      baseRevision: conflict.revision, revision, effectiveAfter: effective }].slice(-MAX_CHAIN)
+    this.store.atomic(() => {
+      this.store.set(KV.control.permission.scope(objectKey),
+        { scopeKey: scope.scopeKey, scope: scope.scope, revision, effective, chain })
+      this.store.delete(KV.control.permission.conflict(objectKey))
+      this.store.set(KV.control.permission.convergence, { revision, logThrough: this.logThrough() })
+      this.store.db.prepare(
+        'INSERT INTO permission_conflict_resolutions (node_id, resolution_id, digest, conflict_id, scope_key, revision, '
+        + 'receipt, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(deviceId, resolutionId, digest, conflictId, scope.scopeKey, revision, JSON.stringify(receipt), receipt.at)
+    })
+    return { ok: true, receipt, replayed: false }
+  }
+
+  /**
+   * The owner of the object of a conflict, checked again when the user decides.
+   *
+   * The decision gives the object what one side holds, so it is checked against the records of the control plane
+   * exactly like a change is: a local object belongs to the device that holds it in its current installation, a
+   * canonical object belongs to a Session that really runs on that device and that was not revoked, and a device object
+   * belongs to a device this control plane holds.
+   */
+  private verifyResolutionOwner(deviceId: string, scope: PermissionScope): PermissionResolutionOutcome | undefined {
+    if (scope.kind === 'local') {
+      const device = this.store.get(KV.control.permission.device(deviceId))
+      if (scope.deviceId !== deviceId || device === undefined || scope.installationEpoch !== device.installationEpoch) {
+        return resolutionRefused('target_not_owned', 'A local permission belongs to the device that holds it')
+      }
+      return undefined
+    }
+    if (scope.kind === 'canonical') {
+      const session = this.host.session(scope.controlSessionId)
+      if (session === undefined) {
+        return resolutionRefused('target_unknown', 'There is no Session of that id')
+      }
+      if (session.nodeId !== deviceId) {
+        return resolutionRefused('target_not_owned', 'That Session runs on another node')
+      }
+      if (session.assignmentId !== undefined) {
+        const target = this.host.assignmentTarget(session.assignmentId)
+        if (target === undefined || target.nodeId !== deviceId) {
+          return resolutionRefused('target_not_owned', 'The Assignment of that Session runs on another node')
+        }
+      }
+      if (session.revokedAt !== undefined) {
+        return resolutionRefused('target_revoked', 'That Session was revoked')
+      }
+      return undefined
+    }
+    if (scope.kind === 'device' && !this.host.nodeExists(scope.deviceId)) {
+      return resolutionRefused('target_unknown', 'There is no device of that id')
+    }
+    return undefined
   }
 
   /**
@@ -1115,7 +1480,10 @@ export class PermissionSyncHub {
           return rejected(record.changeId, 'target_not_owned', 'The Assignment of that Session runs on another node')
         }
       }
-      if (session.revokedAt !== undefined && record.operation !== 'revoke' && record.operation !== 'narrow') {
+      // A Session that was revoked has no authority left, so it may not be given more — it may only be given less, and
+      // taking one resource away is giving less.
+      if (session.revokedAt !== undefined && record.operation !== 'revoke' && record.operation !== 'narrow'
+        && record.operation !== 'revoke_resource') {
         return rejected(record.changeId, 'target_revoked', 'That Session was revoked')
       }
       return undefined
@@ -1134,9 +1502,12 @@ export class PermissionSyncHub {
   private causality(scope: PermissionScopeState, record: PermissionChangeRecord, device: PermissionDeviceState):
   'apply' | 'conflict' | 'pending' {
     if (record.baseRevision > device.syncedRevision) return 'pending'
+    // Exact removal can apply to a stale head because it subtracts only the named resource. It still has to wait for
+    // any explicit predecessor from this installation, including grants queued before the removal.
+    const canSubtractFromHead = record.operation === 'revoke_resource'
     const head = scope.chain.at(-1)
     if (record.previousChangeId === undefined) {
-      return head === undefined || record.baseRevision >= head.revision ? 'apply' : 'conflict'
+      return canSubtractFromHead || head === undefined || record.baseRevision >= head.revision ? 'apply' : 'conflict'
     }
     const previous = this.store.get(KV.control.permission.change(record.previousChangeId))
     const acknowledged = this.store.get(KV.control.permission.ledger(record.previousChangeId))
@@ -1145,7 +1516,8 @@ export class PermissionSyncHub {
       || previous.deviceSeq >= record.deviceSeq || permissionObjectKey(previous) !== permissionObjectKey(record)) {
       return 'pending'
     }
-    return head === undefined || head.changeId === previous.changeId || record.baseRevision >= head.revision ? 'apply' : 'conflict'
+    return canSubtractFromHead || head === undefined || head.changeId === previous.changeId || record.baseRevision >= head.revision
+      ? 'apply' : 'conflict'
   }
 
   /**
@@ -1200,6 +1572,9 @@ export class PermissionSyncHub {
     const effective = mergeStates(scope.effective, other)
     const revision = this.revision() + 1
     const branches: PermissionConflictBranch[] = []
+    // Both sides are written down with the state the object would really be in if that side won — the whole state of
+    // the object, and never the operand of the change. A side whose state does not fit the bound is written down as
+    // not selectable rather than cut short: a shortened state would be a state nobody chose.
     if (head !== undefined) {
       const applied = this.store.get(KV.control.permission.change(head.changeId))
       branches.push({ changeId: head.changeId, deviceId: head.deviceId, installationEpoch: applied?.installationEpoch ?? '',
@@ -1207,14 +1582,14 @@ export class PermissionSyncHub {
         ...(applied?.app === undefined ? {} : { app: applied.app }),
         ...(applied?.appGroup === undefined ? {} : { appGroup: applied.appGroup }),
         resourceScope: [...(applied?.resourceScope ?? [])], ...(applied?.expiry === undefined ? {} : { expiry: applied.expiry }),
-        createdAt: applied?.createdAt ?? '' })
+        createdAt: applied?.createdAt ?? '', ...sideState(scope.effective) })
     }
     branches.push({ changeId: record.changeId, deviceId: record.originDeviceId, installationEpoch: record.installationEpoch,
       deviceSeq: record.deviceSeq, operation: record.operation, capability: record.capability,
       ...(record.app === undefined ? {} : { app: record.app }),
       ...(record.appGroup === undefined ? {} : { appGroup: record.appGroup }),
       resourceScope: [...record.resourceScope], ...(record.expiry === undefined ? {} : { expiry: record.expiry }),
-      createdAt: record.createdAt })
+      createdAt: record.createdAt, ...sideState(other) })
     const conflictId = `permission-conflict-${conflictDigest(objectKey, branches.map(branch => branch.changeId))}`
     const conflict: PermissionConflict = { conflictId, scopeKey: scope.scopeKey, status: 'conflict_pending_user',
       baseRevision: record.baseRevision, revision, branches, effective, createdAt: this.host.now() }
@@ -1290,6 +1665,63 @@ function emptyScope(scope: PermissionScope): PermissionScopeState {
 /** The identity of a conflict: the object and the two changes that forked it. */
 function conflictDigest(scopeKey: string, changeIds: readonly string[]): string {
   return createHash('sha256').update(JSON.stringify([scopeKey, ...changeIds.slice().sort()])).digest('hex').slice(0, 32)
+}
+
+/** Whether a state of one side fits the bound a saved side may carry. */
+function withinBranchBounds(state: readonly PermissionGrant[]): boolean {
+  return state.length <= MAX_BRANCH_GRANTS
+    && state.every(grant => grant.resourceScope.length <= MAX_RESOURCES)
+}
+
+/** The saved form of the state of one side: the state itself, or the reason why it may not be chosen. */
+function sideState(state: readonly PermissionGrant[]):
+{ effectiveAfter: readonly PermissionGrant[]; selectable: true } | { selectable: false; unselectableReason: string } {
+  return withinBranchBounds(state)
+    ? { effectiveAfter: state.map(grant => ({ ...grant, resourceScope: [...grant.resourceScope] })), selectable: true }
+    : { selectable: false, unselectableReason: 'state-too-large' }
+}
+
+/** The key of the one grant a permission object is about, read from the key of the object. */
+function objectGrantKeyOf(objectKey: string): string {
+  try {
+    const parsed = JSON.parse(objectKey) as unknown
+    if (Array.isArray(parsed) && typeof parsed[1] === 'string') return parsed[1]
+  } catch {
+    // A key that is not the key of an object names no grant; nothing is then chosen from it.
+  }
+  return ''
+}
+
+/** The receipt of a decision, read back from the ledger, or nothing when it cannot be read as one. */
+function decodeReceipt(value: string): PermissionResolutionReceipt | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(value)
+  } catch {
+    return undefined
+  }
+  if (!isRecord(parsed)) return undefined
+  const resolutionId = identifier(parsed.resolutionId)
+  const conflictId = identifier(parsed.conflictId)
+  const choice = parsed.choice
+  if (resolutionId === undefined || conflictId === undefined || typeof parsed.scopeKey !== 'string'
+    || !PERMISSION_CONFLICT_CHOICES.includes(choice as PermissionConflictChoice)
+    || !Number.isSafeInteger(parsed.revision) || !Array.isArray(parsed.branchChangeIds)
+    || parsed.branchChangeIds.some(id => identifier(id) === undefined) || typeof parsed.at !== 'string'
+    || !Array.isArray(parsed.effective)) {
+    return undefined
+  }
+  return {
+    resolutionId, conflictId, scopeKey: parsed.scopeKey, choice: choice as PermissionConflictChoice,
+    branchChangeIds: parsed.branchChangeIds.map(String), revision: parsed.revision as number,
+    effective: parsed.effective as readonly PermissionGrant[], at: parsed.at,
+  }
+}
+
+/** A refusal of a decision; nothing is written. */
+function resolutionRefused(code: PermissionResolutionCode, reason: string):
+{ ok: false; code: PermissionResolutionCode; reason: string } {
+  return { ok: false, code, reason }
 }
 
 /** A refusal that fails closed. */

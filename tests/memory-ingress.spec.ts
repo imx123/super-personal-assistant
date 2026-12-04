@@ -23,6 +23,9 @@
  *   payload of a third party is never taken for a fact;
  * - the source, the candidate and the receipt are written together: a candidate that could not be written takes its
  *   source and its receipt with it;
+ * - a receipt is not a review: the review door answers what was decided about one intent of one device — pending,
+ *   approved, rejected or unknown — to that device and that installation alone, and it never says that a candidate
+ *   was received;
  * - the permanent deletion of a memory takes the copies of those words with it: no fingerprint of a deleted fact is
  *   left in the file.
  */
@@ -513,5 +516,95 @@ describe('the memory ingress of a device', () => {
       source: { kind: 'operator_explicit' } }, PHONE.token)
     expect(ownSource.status).toBe(400)
     expect(rowsOf('memory_ingress_intents')).toBe(0)
+  })
+
+  it('answers what was decided about an intent, and never that it was received', async () => {
+    const path = `/v1/nodes/${PHONE.nodeId}/memory/candidates`
+    const review = (intentId: string, installationId = INSTALLATION) =>
+      `${path}/${intentId}/review?installationId=${encodeURIComponent(installationId)}`
+    expect((await call(path, statement(), PHONE.token)).status).toBe(201)
+
+    // A receipt says that the candidate was received. The review says what was decided about it, and while nothing
+    // was, it says that it waits — never that it passed.
+    const waiting = await call(review('intent-one'), undefined, PHONE.token, 'GET')
+    expect(waiting.status).toBe(200)
+    expect(await waiting.json()).toEqual({ intentId: 'intent-one', state: 'pending' })
+
+    // A person decides for it, and only then does the device learn that it was approved.
+    const queued = control.memoryCandidatesForOperator().rows[0]!
+    const decided = control.decideMemoryCandidate({ candidateId: queued.candidateId, decision: 'approve',
+      checksum: queued.checksum })
+    expect(decided.ok).toBe(true)
+    const approved = await call(review('intent-one'), undefined, PHONE.token, 'GET')
+    const reviewBody = await approved.json() as Record<string, unknown>
+    expect(reviewBody).toEqual({ intentId: 'intent-one', state: 'approved' })
+
+    // The answer is the state and nothing else: no text, no note of the reviewer, no id of a candidate or a memory.
+    expect(Object.keys(reviewBody).sort()).toEqual(['intentId', 'state'])
+  })
+
+  it('says that a decision against an intent is a rejection', async () => {
+    const path = `/v1/nodes/${PHONE.nodeId}/memory/candidates`
+    expect((await call(path, statement({ intentId: 'intent-refused' }), PHONE.token)).status).toBe(201)
+    const queued = control.memoryCandidatesForOperator().rows[0]!
+    const decided = control.decideMemoryCandidate({ candidateId: queued.candidateId, decision: 'reject',
+      checksum: queued.checksum, note: '这条不对' })
+    expect(decided.ok).toBe(true)
+
+    const answer = await call(`${path}/intent-refused/review?installationId=${INSTALLATION}`, undefined, PHONE.token, 'GET')
+    expect(answer.status).toBe(200)
+    // The note of the reviewer stays with the control plane.
+    expect(await answer.json()).toEqual({ intentId: 'intent-refused', state: 'rejected' })
+  })
+
+  it('says that the review of a fact that was already in the queue is unknown', async () => {
+    const path = `/v1/nodes/${PHONE.nodeId}/memory/candidates`
+    expect((await call(path, statement(), PHONE.token)).status).toBe(201)
+    // The very same words under a new intent: the control plane took the intent, and the fact was already there.
+    const again = await call(path, statement({ intentId: 'same-statement-new-intent' }), PHONE.token)
+    expect(await again.json()).toMatchObject({ duplicate: true })
+
+    // The candidate that waits is not this device's own, so this door does not tell what became of it.
+    const answer = await call(`${path}/same-statement-new-intent/review?installationId=${INSTALLATION}`, undefined,
+      PHONE.token, 'GET')
+    expect(answer.status).toBe(200)
+    expect(await answer.json()).toEqual({ intentId: 'same-statement-new-intent', state: 'unknown' })
+  })
+
+  it('opens the review of an intent to that device, that installation and no one else', async () => {
+    const path = `/v1/nodes/${PHONE.nodeId}/memory/candidates`
+    expect((await call(path, statement(), PHONE.token)).status).toBe(201)
+    const review = `${path}/intent-one/review?installationId=${INSTALLATION}`
+
+    // The operator's console token, the read-only token and no credential at all are not a device credential.
+    for (const token of [OPERATOR_TOKEN, VIEWER_TOKEN, undefined]) {
+      expect((await call(review, undefined, token, 'GET')).status).toBe(401)
+    }
+    // Another device's credential opens another device's door and not this one.
+    expect((await call(review, undefined, DESKTOP.token, 'GET')).status).toBe(403)
+    // An intent that was never given, and an intent of another installation of this device, are answered the same way.
+    expect((await call(`${path}/intent-never-given/review?installationId=${INSTALLATION}`, undefined, PHONE.token,
+      'GET')).status).toBe(404)
+    expect((await call(`${path}/intent-one/review?installationId=${OTHER_INSTALLATION}`, undefined, PHONE.token,
+      'GET')).status).toBe(404)
+    // A name that is not an id at all is not a question about an intent.
+    expect((await call(`${path}/intent-one/review`, undefined, PHONE.token, 'GET')).status).toBe(400)
+    // And the device's own credential with its own installation does open it.
+    expect((await call(review, undefined, PHONE.token, 'GET')).status).toBe(200)
+  })
+
+  it('says nothing about the review of an intent whose memory was deleted', async () => {
+    const path = `/v1/nodes/${PHONE.nodeId}/memory/candidates`
+    expect((await call(path, statement({ intentId: 'intent-to-delete' }), PHONE.token)).status).toBe(201)
+    const queued = control.memoryCandidatesForOperator().rows[0]!
+    const decided = control.decideMemoryCandidate({ candidateId: queued.candidateId, decision: 'approve',
+      checksum: queued.checksum })
+    const memoryId = decided.ok ? decided.memory?.memoryId ?? '' : ''
+    const memory = control.memoryRecordForOperator(memoryId)!
+    expect(control.memoryDeleteByOperator({ memoryId, checksum: memory.checksum, reason: '测试删除' }).ok).toBe(true)
+
+    // The intent is closed: the review door answers exactly as the receipt door does.
+    const answer = await call(`${path}/intent-to-delete/review?installationId=${INSTALLATION}`, undefined, PHONE.token, 'GET')
+    expect(answer.status).toBe(404)
   })
 })

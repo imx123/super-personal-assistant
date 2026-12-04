@@ -39,8 +39,9 @@ const MAX_SCOPE_ID = 160
  * They live in the control plane's own file, beside the memory tables they refer to, so one snapshot of that file takes
  * the receipts, the sources and the candidates together: a receipt may never name a candidate that is not there.
  *
- * The keys are the operator's own registrations, the intents are the receipts of what a device sent, and the sources
- * are the statements those intents registered. None of them keeps the text of a memory.
+ * The keys are the operator's own registrations, the intents are the receipts of what a device sent, the sources
+ * are the statements those intents registered, and the reviews are the link from one intent to the one candidate that
+ * intent really wrote. None of them keeps the text of a memory.
  */
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS memory_ingress_keys (
@@ -83,6 +84,12 @@ CREATE TABLE IF NOT EXISTS memory_ingress_sources (
 );
 CREATE INDEX IF NOT EXISTS memory_ingress_sources_fingerprint
   ON memory_ingress_sources(scope_type, scope_id, content_fingerprint);
+CREATE TABLE IF NOT EXISTS memory_ingress_reviews (
+  node_id TEXT NOT NULL,
+  intent_id TEXT NOT NULL,
+  candidate_id TEXT NOT NULL,
+  PRIMARY KEY (node_id, intent_id)
+);
 `
 
 /** The kinds of source an ingress may carry. The list is closed. */
@@ -153,6 +160,35 @@ export type MemoryIngressCode =
 /** The answer of the ingress. */
 export type MemoryIngressOutcome =
   | { readonly ok: true; readonly receipt: MemoryIngressReceipt; readonly replayed: boolean }
+  | { readonly ok: false; readonly code: MemoryIngressCode; readonly reason: string }
+
+/**
+ * What became of the review of one intent.
+ *
+ * The list is closed, and it is the list of this door and not the list of the memory service:
+ *
+ * - `pending` — the candidate still waits for a decision, whoever is to take it;
+ * - `approved` — a person decided for it and it became a memory;
+ * - `rejected` — a person decided against it;
+ * - `unknown` — this control plane cannot say: the intent wrote no candidate of its own (the fact was already in the
+ *   queue), or the candidate is not there any more, or it stands in a state this door does not name.
+ *
+ * **A receipt is not a review.** `queued` and `pending_human_confirm` say that a candidate was received and where it
+ * waits; only this answer says what was decided about it, and it says nothing when nothing was.
+ */
+export type MemoryIngressReviewState = 'pending' | 'approved' | 'rejected' | 'unknown'
+
+/** The review of one intent, as the device that sent it may read it. */
+export interface MemoryIngressReview {
+  /** The intent the review is about. */
+  readonly intentId: string
+  /** What became of it. */
+  readonly state: MemoryIngressReviewState
+}
+
+/** The answer of the ingress to a question about the review of one intent. */
+export type MemoryIngressReviewOutcome =
+  | { readonly ok: true; readonly review: MemoryIngressReview }
   | { readonly ok: false; readonly code: MemoryIngressCode; readonly reason: string }
 
 /** One registered key, as the operator reads it. */
@@ -660,6 +696,14 @@ export class MemoryIngressHub {
           + 'content_fingerprint, status, duplicate, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(nodeId, request.intentId, request.installationId, request.keyId, digestOf(request), scope.scopeType,
             scope.scopeId, fingerprint, status, result.duplicate ? 1 : 0, now)
+        // The link to the candidate this intent really wrote, so a later question about the review of this intent reads
+        // that one candidate and no other. A fact that was already in the queue is not this device's candidate: nothing
+        // is linked for it, and the answer about its review stays unknown.
+        if (!result.duplicate && result.candidate !== undefined) {
+          this.store.db.prepare(
+            'INSERT INTO memory_ingress_reviews (node_id, intent_id, candidate_id) VALUES (?, ?, ?)')
+            .run(nodeId, request.intentId, result.candidate.candidateId)
+        }
         return { ok: true, receipt: { ...receipt, status, duplicate: result.duplicate }, replayed: false }
       })
     } catch (error) {
@@ -683,6 +727,91 @@ export class MemoryIngressHub {
     const recorded = this.intentOf(nodeId, id)
     if (recorded === undefined || recorded.digest === '') return refused('intent_not_found', 'There is no such intent')
     return { ok: true, receipt: recorded.receipt, replayed: true }
+  }
+
+  /**
+   * Check one user confirmation of one device against the key the operator registered for its installation.
+   *
+   * This is the *only* way another door may ask whether a signature of a person is really theirs: the rules about which
+   * key is in force, which installation is the current one and which node may speak at all live here, beside the
+   * registrations they are about, so a second door can never quietly keep a weaker rule of its own.
+   *
+   * The caller builds the bytes that were signed — its own domain label included — and this method checks the signature
+   * over exactly those bytes. It writes nothing: it is a question about evidence, not an acceptance.
+   *
+   * The order of the checks is the order of the facts: which device is talking, then whether the key of that
+   * installation is registered, then whether it is still the current one and still in force, and only then the
+   * signature itself.
+   */
+  verifyUserConfirmation(nodeId: string, input: {
+    readonly installationId: string
+    readonly keyId: string
+    readonly canonicalInput: string
+    readonly signature: string
+  }): { ok: true } | { ok: false; code: MemoryIngressCode; reason: string } {
+    const refusal = this.nodeRefusal(nodeId)
+    if (refusal !== undefined) return refusal
+    const installationId = identifier(input.installationId)
+    const keyId = identifier(input.keyId)
+    if (installationId === undefined || keyId === undefined) {
+      return refused('invalid_request', 'A confirmation names the installation it was made in and the key that signed it')
+    }
+    const key = this.keyOf(nodeId, installationId, keyId)
+    if (key === undefined) {
+      return refused('key_unknown', 'That key is not registered for that installation')
+    }
+    if (key.retiredAt !== '') {
+      return refused('installation_retired', 'That installation is not the current one any more')
+    }
+    if (key.revokedAt !== '') {
+      return refused('key_revoked', 'That key was taken away')
+    }
+    if (typeof input.canonicalInput !== 'string' || input.canonicalInput === ''
+      || typeof input.signature !== 'string' || input.signature.length === 0 || input.signature.length > MAX_ENCODED) {
+      return refused('invalid_request', 'A confirmation carries the bytes it signed and the signature over them')
+    }
+    if (!verifyStatement(Buffer.from(key.publicKey, 'base64url'), input.signature, input.canonicalInput)) {
+      return refused('signature_invalid', 'The signature does not match the confirmation')
+    }
+    return { ok: true }
+  }
+
+  /**
+   * The review of one intent of one device.
+   *
+   * The question is fenced three times, and each fence is a fact this control plane holds itself: the credential named
+   * the node, the intent has to be an intent of that node, and the installation the question names has to be the
+   * installation that sent that intent. An intent of another device, an intent that was never given, an intent of
+   * another installation of this device and a closed intent are all answered the same way — there is no such intent —
+   * so the answer never says which of them it was.
+   *
+   * The answer carries the state of the review and nothing else: no text of the candidate, no note of the reviewer, no
+   * id of the candidate, no id of a memory and nothing about any other device.
+   */
+  reviewOf(nodeId: string, intentId: string, installationId: string): MemoryIngressReviewOutcome {
+    const refusal = this.nodeRefusal(nodeId)
+    if (refusal !== undefined) return refusal
+    const id = identifier(intentId)
+    const installation = identifier(installationId)
+    if (id === undefined || installation === undefined) {
+      return refused('invalid_request', 'An intent id and an installation id are short names of their own')
+    }
+    const recorded = this.store.db.prepare(
+      'SELECT installation_id, digest FROM memory_ingress_intents WHERE node_id = ? AND intent_id = ?')
+      .get(nodeId, id) as { installation_id?: unknown; digest?: unknown } | undefined
+    if (recorded === undefined || String(recorded.digest ?? '') === ''
+      || String(recorded.installation_id ?? '') !== installation) {
+      return refused('intent_not_found', 'There is no such intent')
+    }
+    const link = this.store.db.prepare(
+      'SELECT candidate_id FROM memory_ingress_reviews WHERE node_id = ? AND intent_id = ?')
+      .get(nodeId, id) as { candidate_id?: unknown } | undefined
+    const candidateId = link === undefined ? '' : String(link.candidate_id ?? '')
+    if (candidateId === '') return { ok: true, review: { intentId: id, state: 'unknown' } }
+    const candidate = this.store.db.prepare('SELECT status FROM memory_candidates WHERE candidate_id = ?')
+      .get(candidateId) as { status?: unknown } | undefined
+    if (candidate === undefined) return { ok: true, review: { intentId: id, state: 'unknown' } }
+    return { ok: true, review: { intentId: id, state: reviewStateOf(String(candidate.status ?? '')) } }
   }
 
   /**
@@ -895,6 +1024,17 @@ function scopeOfRequest(request: MemoryIngressRequest): MemoryScope | undefined 
 /** The fingerprint of a body in a scope: the very one the memory service computes. */
 function fingerprintOf(content: string, scope: MemoryScope): string {
   return contentFingerprint(redact(content), scope)
+}
+
+/** The states of a candidate that mean it still waits for a decision. */
+const REVIEW_PENDING = new Set(['queued', 'reviewing', 'pending_human_confirm', 'conflict_pending'])
+
+/** What this door says about the review of a candidate in that state. */
+function reviewStateOf(status: string): MemoryIngressReviewState {
+  if (REVIEW_PENDING.has(status)) return 'pending'
+  if (status === 'active') return 'approved'
+  if (status === 'rejected') return 'rejected'
+  return 'unknown'
 }
 
 /** Where a candidate waits. */

@@ -575,3 +575,164 @@ describe('the permission sync hub', () => {
     expect(state.scopes[0]?.scopeKey).toBe(`local:${PHONE.nodeId}:${EPOCH}:task-1:session-1`)
   })
 })
+
+/**
+ * The restrict-only revoke of one exact resource.
+ *
+ * What the tests hold to:
+ *
+ * - the operation subtracts the one resource the user named from the grant that is there, and changes nothing else —
+ *   not another resource, not another capability, not another session, not the expiry;
+ * - it is idempotent: a grant that is not there, or a resource that is not in the reach of the grant that is there,
+ *   leaves the state exactly as it was and still counts as an applied change;
+ * - a base that is older than the head is not a fork for it: the head keeps every other resource, including the ones
+ *   that were added after that base, and nothing of the old base is brought back;
+ * - the record may not carry anything but the one resource: no second resource, no expiry, no conflict resolution and
+ *   no global scope;
+ * - a device that did not opt in is never handed a record of this operation, and still gets the old operations, the
+ *   whole state, the cursor and the confirmations.
+ */
+describe('the revoke of one exact resource', () => {
+  const phoneScope = () => localScope(PHONE.nodeId)
+
+  it('subtracts the one resource that was named and leaves everything else alone', () => {
+    control.pullPermissionState(PHONE.nodeId, 0, EPOCH)
+    control.pullPermissionState(DESKTOP.nodeId, 0, EPOCH)
+    const expiry = '2027-01-01T00:00:00.000Z'
+
+    submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-1', deviceSeq: 1, baseRevision: 0,
+      scope: phoneScope(), capability: 'camera', resourceScope: ['photos', 'videos'], expiry }))
+    submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-2', deviceSeq: 2, baseRevision: 1,
+      scope: phoneScope(), capability: 'microphone', resourceScope: ['voice'] }))
+    // The object of another device is another object: a subtraction here never reaches it.
+    submit(DESKTOP.nodeId, DESKTOP.token, record({ changeId: 'desktop-1', originDeviceId: DESKTOP.nodeId,
+      deviceSeq: 1, baseRevision: 0, scope: localScope(DESKTOP.nodeId), capability: 'camera',
+      resourceScope: ['photos'] }))
+
+    const taken = submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-3', deviceSeq: 3, baseRevision: 2,
+      scope: phoneScope(), operation: 'revoke_resource', capability: 'camera', resourceScope: ['photos'] }))
+    expect(taken.results[0]).toMatchObject({ status: 'synced', code: 'applied', retryable: false })
+
+    const state = control.pullPermissionState(PHONE.nodeId, 0, EPOCH)
+    const phone = state.scopes.find(scope => scope.scopeKey === permissionScopeKey(phoneScope()))!
+    expect(phone.effective).toHaveLength(2)
+    // The other resource of the same grant is kept, and so is the expiry the user never touched.
+    expect(phone.effective).toContainEqual({ capability: 'camera', resourceScope: ['videos'], expiry })
+    expect(phone.effective).toContainEqual({ capability: 'microphone', resourceScope: ['voice'] })
+    expect(state.scopes.find(scope => scope.scopeKey === permissionScopeKey(localScope(DESKTOP.nodeId)))?.effective)
+      .toEqual([{ capability: 'camera', resourceScope: ['photos'] }])
+  })
+
+  it('keeps the resources that were added after the base it was made on, and never brings the old base back', () => {
+    control.pullPermissionState(PHONE.nodeId, 0, EPOCH)
+    submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-1', deviceSeq: 1, baseRevision: 0,
+      scope: phoneScope(), capability: 'camera', resourceScope: ['photos', 'videos'] }))
+    // A newer change of the same object adds a resource: the head is now ahead of the base of the subtraction.
+    submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-2', deviceSeq: 2, baseRevision: 1,
+      scope: phoneScope(), operation: 'expand', capability: 'camera', resourceScope: ['notes'] }))
+
+    const taken = submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-3', deviceSeq: 3, baseRevision: 1,
+      scope: phoneScope(), operation: 'revoke_resource', capability: 'camera', resourceScope: ['photos'] }))
+    expect(taken.results[0]).toMatchObject({ status: 'synced', code: 'applied' })
+
+    const state = control.pullPermissionState(PHONE.nodeId, 0, EPOCH)
+    expect(state.scopes.find(scope => scope.scopeKey === permissionScopeKey(phoneScope()))?.effective)
+      .toEqual([{ capability: 'camera', resourceScope: ['videos', 'notes'] }])
+    expect(state.conflicts).toEqual([])
+
+    // The operations of the old protocol keep the meaning they always had: the same stale base is still a fork.
+    const stale = submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-4', deviceSeq: 4, baseRevision: 1,
+      scope: phoneScope(), operation: 'narrow', capability: 'camera', resourceScope: ['videos'] }))
+    expect(stale.results[0]).toMatchObject({ status: 'conflict_pending_user' })
+  })
+
+  it('waits for a named predecessor before subtracting from the current grant', () => {
+    control.pullPermissionState(PHONE.nodeId, 0, EPOCH)
+    submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-1', deviceSeq: 1, baseRevision: 0,
+      scope: phoneScope(), capability: 'camera', resourceScope: ['photos'] }))
+
+    const removal = submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-3', deviceSeq: 3, baseRevision: 1,
+      previousChangeId: 'phone-2', scope: phoneScope(), operation: 'revoke_resource', capability: 'camera',
+      resourceScope: ['photos'] }))
+    expect(removal.results[0]).toMatchObject({ status: 'pending_retry', code: 'causal_dependency_pending' })
+    expect(control.pullPermissionState(PHONE.nodeId, 0, EPOCH).scopes[0]?.effective)
+      .toEqual([{ capability: 'camera', resourceScope: ['photos'] }])
+  })
+
+  it('is idempotent when the resource or the grant is not there, and answers a repeat with the first result', () => {
+    control.pullPermissionState(PHONE.nodeId, 0, EPOCH)
+    submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-1', deviceSeq: 1, baseRevision: 0,
+      scope: phoneScope(), capability: 'camera', resourceScope: ['photos'] }))
+
+    // A resource that is not in the reach of the grant that is there.
+    const absent = record({ changeId: 'phone-2', deviceSeq: 2, baseRevision: 1, scope: phoneScope(),
+      operation: 'revoke_resource', capability: 'camera', resourceScope: ['videos'] })
+    const first = submit(PHONE.nodeId, PHONE.token, absent)
+    expect(first.results[0]).toMatchObject({ status: 'synced', code: 'applied' })
+    // A grant that is not there at all.
+    const missing = submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-3', deviceSeq: 3, baseRevision: 2,
+      scope: phoneScope(), operation: 'revoke_resource', capability: 'microphone', resourceScope: ['voice'] }))
+    expect(missing.results[0]).toMatchObject({ status: 'synced', code: 'applied' })
+
+    const state = control.pullPermissionState(PHONE.nodeId, 0, EPOCH)
+    expect(state.scopes.find(scope => scope.scopeKey === permissionScopeKey(phoneScope()))?.effective)
+      .toEqual([{ capability: 'camera', resourceScope: ['photos'] }])
+
+    // The very same change again is the very same fact, whatever its number is now.
+    expect(submit(PHONE.nodeId, PHONE.token, absent).results[0]).toEqual(first.results[0])
+  })
+
+  it('refuses a record that carries anything but the one resource', () => {
+    control.pullPermissionState(PHONE.nodeId, 0, EPOCH)
+    const refused = [
+      record({ changeId: 'phone-1', scope: phoneScope(), operation: 'revoke_resource', capability: 'camera',
+        resourceScope: ['photos', 'videos'] }),
+      record({ changeId: 'phone-2', scope: phoneScope(), operation: 'revoke_resource', capability: 'camera',
+        resourceScope: ['photos'], expiry: '2027-01-01T00:00:00.000Z' }),
+      record({ changeId: 'phone-3', scope: phoneScope(), operation: 'revoke_resource', capability: 'camera',
+        resourceScope: ['photos'], resolves: { conflictId: 'permission-conflict-1', branchChangeIds: ['phone-1'] } }),
+      record({ changeId: 'phone-4', scope: { kind: 'global' }, operation: 'revoke_resource', capability: 'camera',
+        resourceScope: ['photos'] }),
+    ]
+    for (const value of refused) {
+      expect(submit(PHONE.nodeId, PHONE.token, value).results[0])
+        .toMatchObject({ status: 'rejected', code: 'invalid_record', retryable: false })
+    }
+    // Nothing was written down.
+    expect(control.pullPermissionState(PHONE.nodeId, 0, EPOCH).revision).toBe(0)
+  })
+
+  it('hands the increments of the operation only to a device that asked for them', async () => {
+    control.pullPermissionState(PHONE.nodeId, 0, EPOCH)
+    control.pullPermissionState(DESKTOP.nodeId, 0, EPOCH)
+    submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-1', deviceSeq: 1, baseRevision: 0,
+      scope: phoneScope(), capability: 'camera', resourceScope: ['photos', 'videos'] }))
+    submit(PHONE.nodeId, PHONE.token, record({ changeId: 'phone-2', deviceSeq: 2, baseRevision: 1,
+      scope: phoneScope(), operation: 'revoke_resource', capability: 'camera', resourceScope: ['photos'] }))
+
+    // A device of an earlier build is never handed a record it cannot parse; it still gets the whole state, the cursor
+    // and the confirmations.
+    const old = control.pullPermissionState(DESKTOP.nodeId, 0, EPOCH)
+    expect(old.changes.map(entry => entry.change.changeId)).toEqual(['phone-1'])
+    expect(old.revision).toBe(2)
+    expect(old.confirmedChangeIds).toEqual(['phone-1', 'phone-2'])
+    expect(old.scopes.find(scope => scope.scopeKey === permissionScopeKey(phoneScope()))?.effective)
+      .toEqual([{ capability: 'camera', resourceScope: ['videos'] }])
+
+    const opted = control.pullPermissionState(DESKTOP.nodeId, 0, EPOCH, [], true)
+    expect(opted.changes.map(entry => entry.change.changeId)).toEqual(['phone-1', 'phone-2'])
+    expect(opted.changes[1]?.change.operation).toBe('revoke_resource')
+
+    // The same over the door of the node: the query is the opt-in, and the answer always declares the capability.
+    server = new ControlPlaneServer(control, { token: OPERATOR_TOKEN })
+    const { url } = await server.listen(0)
+    const pull = (query: string) => fetch(`${url}/v1/nodes/${DESKTOP.nodeId}/permissions?after=0&epoch=${EPOCH}${query}`,
+      { headers: { authorization: `Bearer ${DESKTOP.token}` } })
+    const plain = await (await pull('')).json() as { exactResourceRevoke: boolean; revision: number; changes: unknown[] }
+    expect(plain.exactResourceRevoke).toBe(true)
+    expect(plain.revision).toBe(2)
+    expect(plain.changes).toHaveLength(1)
+    const asked = await (await pull('&exactResourceRevoke=1')).json() as { changes: unknown[] }
+    expect(asked.changes).toHaveLength(2)
+  })
+})
