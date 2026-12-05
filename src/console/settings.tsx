@@ -1,8 +1,9 @@
 import { useState, type ReactElement } from 'react'
 import type { ConsoleRuntimeSettings, RouterOptions } from '../shared/protocol.ts'
 import type { DeploymentField, DeploymentScope, DeploymentView } from '../shared/deployment.ts'
-import { messageOf, put, read, remove, type Overview } from './api.ts'
-import { ActionLine, useAction, useLoaded, type PageProps } from './pages.tsx'
+import { messageOf, put, read, remove, type Overview, type SessionView } from './api.ts'
+import { ActionLine, ExternalForms, useAction, useLoaded, type PageProps } from './pages.tsx'
+import { Segmented, Slip, StateMark, type WorkState } from './primitives.tsx'
 import { CONSOLE_PAGES, modelKey, readPreferences, savePreferences } from './preferences.ts'
 
 interface RuntimeView {
@@ -15,6 +16,7 @@ const SECTIONS = [
   ['settings-browser', '界面与连接'],
   ['settings-router', 'Router'],
   ['settings-runtime', '运行与调度'],
+  ['settings-external', '外部事件'],
   ['settings-storage', '存储与诊断'],
   ['settings-deployment', '部署与凭据'],
 ] as const
@@ -88,6 +90,27 @@ interface DeploymentGroup {
   items: readonly (readonly [DeploymentField, string, string, 'password'?])[]
 }
 
+/** How one line of a setting reads: the state the control plane confirmed, and the word for it. */
+interface Line { state: WorkState; word: string }
+
+/**
+ * The forms that write to the external event sources: a new subscription and a synthetic event.
+ *
+ * They are set up once and looked at rarely, so they live here; the home page keeps the record of what the
+ * subscriptions did.
+ */
+function ExternalSettings(props: { revision: number; refresh: () => void }): ReactElement {
+  const sessions = useLoaded(() => read<{ sessions: SessionView[] }>('/v1/sessions'), props.revision)
+  return (
+    <section className="panel padded settings-section" id="settings-external">
+      <h2>外部事件</h2>
+      <p className="quiet">新建订阅和注入模拟事件放在这里：它们是布置一次的事，不属于今天的工作。</p>
+      {sessions.error ? <p className="notice failure">{sessions.error}</p> : null}
+      <ExternalForms sessions={sessions.data?.sessions ?? []} refresh={props.refresh} />
+    </section>
+  )
+}
+
 export function SettingsPage(props: PageProps): ReactElement {
   const overview = useLoaded(() => read<Overview>('/v1/overview'), props.revision)
   const data = overview.data
@@ -100,24 +123,28 @@ export function SettingsPage(props: PageProps): ReactElement {
       <div className="settings-content">
         <BrowserSettings signOut={props.signOut} />
         <RuntimeSettings refresh={props.refresh} />
+        <ExternalSettings revision={props.revision} refresh={props.refresh} />
         <section className="panel padded settings-section" id="settings-storage">
           <h2>存储与诊断</h2>
           {overview.error ? <p className="notice failure">{overview.error}</p> : null}
-          <dl className="settings-facts">
-            <div><dt>事件序号</dt><dd>{data?.events.seq ?? '—'}</dd></div>
-            <div><dt>保留的事件条数</dt><dd>{data?.events.retained ?? '—'}</dd></div>
-            <div><dt>操作日志条数</dt><dd>{data?.audit?.entries ?? '—'}</dd></div>
-            <div><dt>事件保留</dt><dd>{data?.retention
-              ? `${data.retention.eventRows} 条${data.retention.eventDays ? ` / ${data.retention.eventDays} 天` : ''}` : '—'}</dd></div>
-            <div><dt>操作日志保留</dt><dd>{data?.retention ? (data.retention.auditDays || '长期') + (data.retention.auditDays ? ' 天' : '') : '—'}</dd></div>
-          </dl>
-          <p className="settings-description">在部署与凭据中更改保留上限。降低上限会清理超过限制的历史记录。</p>
+          <Slip
+            no={data?.events.seq === undefined ? '—' : `#${data.events.seq}`}
+            title="控制面自己的账本"
+            fields={[
+              { label: '事件序号', value: String(data?.events.seq ?? '—') },
+              { label: '当前保留的事件条数', value: String(data?.events.retained ?? '—') },
+              { label: '当前保留的操作日志条数', value: String(data?.audit?.entries ?? '—') },
+              { label: '事件保留上限', value: data?.retention ? `${data.retention.eventRows} 条` : '—' },
+              { label: '事件保留天数', value: data?.retention ? (data.retention.eventDays ? `${data.retention.eventDays} 天` : '长期') : '—' },
+              { label: '操作日志保留天数', value: data?.retention ? (data.retention.auditDays ? `${data.retention.auditDays} 天` : '长期') : '—' },
+            ]}
+            log={[{ at: '现在', text: '这些是控制面现在持有的条数；保留上限在「部署与凭据」里改' }]}
+            note="在部署与凭据中更改保留上限。降低上限会清理超过限制的历史记录。" />
         </section>
         <section className="panel padded settings-section" id="settings-deployment">
           <h2>部署与凭据</h2>
           <p className="settings-description">手机节点配对密钥不在这里。Windows 试用控制面的管理员可在「节点」在线轮换，不必重启。以下部署配置保存后，重启相应的进程才会生效。更换地址或密钥前，等正在运行的工作结束，并记下新地址或新密钥。</p>
-          <DeploymentSettings scope="control" groups={CONTROL_FIELDS} />
-          <DeploymentSettings scope="node" groups={NODE_FIELDS} />
+          <DeploymentSettings />
           <p className="settings-description">DSH 的数据目录和 Agent 配置目录由节点启动器设置。模型供应商的 API 密钥在 DSH 中管理。</p>
         </section>
       </div>
@@ -125,7 +152,14 @@ export function SettingsPage(props: PageProps): ReactElement {
   )
 }
 
-function DeploymentSettings(props: { scope: DeploymentScope; groups: readonly DeploymentGroup[] }): ReactElement {
+/**
+ * The deployment configuration of one side: the control plane or the node.
+ *
+ * One side at a time, and the side that is not on screen keeps its unsaved draft. Every field says whether the value
+ * the control plane is running with is the one that was written: a saved value that is not in force yet waits for a
+ * restart, and the page says so instead of pretending it is already in effect.
+ */
+function DeploymentScopeSettings(props: { scope: DeploymentScope; groups: readonly DeploymentGroup[] }): ReactElement {
   const endpoint = `/v1/console/deployment/${props.scope}`
   const [reload, setReload] = useState(0)
   const loaded = useLoaded(() => read<DeploymentView>(endpoint), reload)
@@ -139,9 +173,17 @@ function DeploymentSettings(props: { scope: DeploymentScope; groups: readonly De
   const changes = Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
     value !== (current?.values[key as DeploymentField] ?? '')))
   if (disableViewer) changes.SUPERAGENT_CONTROL_VIEWER_TOKEN = ''
+  const pending = current?.pending ?? []
+  const line: Line = loaded.error ? { state: 'flag', word: '读取失败' }
+    : !current ? { state: 'waiting', word: '正在读取' }
+      : pending.length ? { state: 'waiting', word: `${pending.length} 项待重启` }
+        : { state: 'live', word: '全部已生效' }
 
-  return <details className="settings-env">
-    <summary>{target}配置{current?.pending.length ? ' · 待重启' : ''}</summary>
+  return <>
+    <div className="section-heading">
+      <h3>{target}配置</h3>
+      <StateMark state={line.state} word={line.word} />
+    </div>
     {loaded.error ? <p role="status" className="notice failure">{loaded.error}</p> : null}
     {!current && !loaded.error ? <p className="settings-description">正在读取部署配置…</p> : null}
     {current ? <form onSubmit={event => {
@@ -163,7 +205,8 @@ function DeploymentSettings(props: { scope: DeploymentScope; groups: readonly De
           const secret = type === 'password'
           const viewer = key === 'SUPERAGENT_CONTROL_VIEWER_TOKEN'
           return <div className="settings-row" key={key}>
-            <div><label htmlFor={id}>{label}</label>{current.pending.includes(key) ? <span className="settings-pending">待重启</span> : null}
+            <div><label htmlFor={id}>{label}</label>
+              {pending.includes(key) ? <StateMark state="waiting" word="待重启" /> : null}
               <p id={`${id}-help`}>{help}</p></div>
             <div className="deployment-input">
               <input id={id} name={id} type={type} autoComplete={secret ? 'new-password' : 'off'} spellCheck={false}
@@ -190,7 +233,29 @@ function DeploymentSettings(props: { scope: DeploymentScope; groups: readonly De
       </div>
       <ActionLine state={action.state} />
     </form> : null}
-  </details>
+  </>
+}
+
+/**
+ * The two deployment configurations, one at a time.
+ *
+ * Both are kept on the desk, so a person who is halfway through one of them does not lose the draft by looking at the
+ * other.
+ */
+function DeploymentSettings(): ReactElement {
+  const [scope, setScope] = useState<'control' | 'node'>('control')
+  return (
+    <div className="settings-env">
+      <Segmented label="部署范围" value={scope} onChange={value => setScope(value as 'control' | 'node')}
+        options={[{ value: 'control', label: '控制面' }, { value: 'node', label: '节点' }]} />
+      <div hidden={scope !== 'control'}>
+        <DeploymentScopeSettings scope="control" groups={CONTROL_FIELDS} />
+      </div>
+      <div hidden={scope !== 'node'}>
+        <DeploymentScopeSettings scope="node" groups={NODE_FIELDS} />
+      </div>
+    </div>
+  )
 }
 
 function BrowserSettings(props: { signOut: () => void }): ReactElement {
@@ -241,7 +306,9 @@ function BrowserSettings(props: { signOut: () => void }): ReactElement {
           <div><b>当前标签页的连接</b><p>刷新时自动恢复。断开会清除这个标签页保存的连接密钥。</p></div>
           <button type="button" className="action" onClick={props.signOut}>断开连接</button>
         </div>
-        <button type="button" className="action primary" onClick={() => save('browser')}>保存浏览器偏好</button>
+        <div className="detail-actions">
+          <button type="button" className="action primary" onClick={() => save('browser')}>保存浏览器偏好</button>
+        </div>
         {feedback?.group === 'browser' ? result : null}
       </section>
       <section className="panel padded settings-section" id="settings-router">
@@ -261,9 +328,13 @@ function BrowserSettings(props: { signOut: () => void }): ReactElement {
             {models.map(model => <option key={modelKey(model)} value={modelKey(model)}>{model.name} ({model.provider})</option>)}
           </select>
         </div>
+        {selected && !configured
+          ? <p className="settings-description"><StateMark state="stopped" word="当前不可用" /> 选中的模型不在节点上的模型列表里。</p> : null}
         {options.error || (options.data && models.length === 0)
-          ? <p className="settings-description">暂时无法获取节点上的模型列表。</p> : null}
-        <button type="button" className="action primary" onClick={() => save('router')}>保存 Router 偏好</button>
+          ? <p className="settings-description"><StateMark state="flag" word="暂时无法获取节点上的模型列表" /></p> : null}
+        <div className="detail-actions">
+          <button type="button" className="action primary" onClick={() => save('router')}>保存 Router 偏好</button>
+        </div>
         {feedback?.group === 'router' ? result : null}
       </section>
     </>
@@ -284,40 +355,53 @@ function RuntimeSettings(props: { refresh: () => void }): ReactElement {
       <p className="settings-description">保存后立即生效。点「恢复启动设置」可恢复本次启动时的值。</p>
       {loaded.error ? <p className="notice failure">{loaded.error}</p> : null}
       {!current && !loaded.error ? <p className="settings-description">正在读取运行设置…</p> : null}
-      {current ? <form onSubmit={event => {
-        event.preventDefault()
-        const next = { ...current.values }
-        for (const { key } of RUNTIME_FIELDS) if (draft[key] !== undefined) next[key] = Number(draft[key])
-        action.run(async () => {
-          setSaved(await put<RuntimeView>(endpoint, next))
-          setDraft({})
-        }, '已保存，设置立即生效')
-      }}>
-        {RUNTIME_FIELDS.map(({ key, label, unit, help }) => <div className="settings-row" key={key}>
-          <div><label htmlFor={`settings-${key}`}>{label}</label><p id={`settings-${key}-help`}>{help}</p></div>
-          <div className="settings-number">
-            <input id={`settings-${key}`} type="number" min="0" step="1" required
-              max={unit === '毫秒' ? 2_147_483_647 : Number.MAX_SAFE_INTEGER}
-              aria-describedby={`settings-${key}-help`} disabled={action.state.busy}
-              value={draft[key] ?? current.values[key]} onChange={event =>
-                setDraft(value => ({ ...value, [key]: event.target.value }))} />
-            <span>{unit}</span>
-          </div>
-        </div>)}
-        <div className="settings-row">
-          <div><b>定时任务时区</b><p>在「部署与凭据」中修改，重启控制面后生效。改完后到「定时任务」里重新保存已有的任务，它们会按新时区重新计算下次运行时间。</p></div>
-          <span>UTC 偏移 {current.schedulerOffsetMinutes} 分钟</span>
-        </div>
-        <div className="detail-actions">
-          <button type="submit" className="action primary"
-            disabled={action.state.busy || Object.keys(draft).length === 0}>保存运行设置</button>
-          <button type="button" className="action" disabled={action.state.busy} onClick={() => action.run(async () => {
-            setSaved(await remove<RuntimeView>(endpoint))
+      {current ? <>
+        <Slip no={endpoint} title="当前生效的运行设置"
+          fields={[
+            { label: '定时任务检查间隔', value: `${current.values.schedulerTickMs} 毫秒` },
+            { label: '自动清理残留会话的间隔', value: `${current.values.reconcileIntervalMs} 毫秒` },
+            { label: '会话令牌过期宽限', value: `${current.values.tokenRefreshGraceSeconds} 秒` },
+          ]}
+          log={[{ at: '现在', text: '保存后立即生效，不需要重启控制面', tone: 'current' }]}
+          note="面单上是控制面现在正在用的值。下面的输入框是草稿，保存之后才会换上去。" />
+        <p className="settings-description">本次启动时的值：定时任务检查间隔 {current.startup.schedulerTickMs} 毫秒，
+          自动清理残留会话的间隔 {current.startup.reconcileIntervalMs} 毫秒，
+          会话令牌过期宽限 {current.startup.tokenRefreshGraceSeconds} 秒。点「恢复启动设置」就回到这里。</p>
+        <form onSubmit={event => {
+          event.preventDefault()
+          const next = { ...current.values }
+          for (const { key } of RUNTIME_FIELDS) if (draft[key] !== undefined) next[key] = Number(draft[key])
+          action.run(async () => {
+            setSaved(await put<RuntimeView>(endpoint, next))
             setDraft({})
-          }, '已恢复本次启动时的设置')}>恢复启动设置</button>
-        </div>
-        <ActionLine state={action.state} />
-      </form> : null}
+          }, '已保存，设置立即生效')
+        }}>
+          {RUNTIME_FIELDS.map(({ key, label, unit, help }) => <div className="settings-row" key={key}>
+            <div><label htmlFor={`settings-${key}`}>{label}</label><p id={`settings-${key}-help`}>{help}</p></div>
+            <div className="settings-number">
+              <input id={`settings-${key}`} type="number" min="0" step="1" required
+                max={unit === '毫秒' ? 2_147_483_647 : Number.MAX_SAFE_INTEGER}
+                aria-describedby={`settings-${key}-help`} disabled={action.state.busy}
+                value={draft[key] ?? current.values[key]} onChange={event =>
+                  setDraft(value => ({ ...value, [key]: event.target.value }))} />
+              <span>{unit}</span>
+            </div>
+          </div>)}
+          <div className="settings-row">
+            <div><b>定时任务时区</b><p>在「部署与凭据」中修改，重启控制面后生效。改完后到「定时任务」里重新保存已有的任务，它们会按新时区重新计算下次运行时间。</p></div>
+            <span>UTC 偏移 {current.schedulerOffsetMinutes} 分钟</span>
+          </div>
+          <div className="detail-actions">
+            <button type="submit" className="action primary"
+              disabled={action.state.busy || Object.keys(draft).length === 0}>保存运行设置</button>
+            <button type="button" className="action" disabled={action.state.busy} onClick={() => action.run(async () => {
+              setSaved(await remove<RuntimeView>(endpoint))
+              setDraft({})
+            }, '已恢复本次启动时的设置')}>恢复启动设置</button>
+          </div>
+          <ActionLine state={action.state} />
+        </form>
+      </> : null}
     </section>
   )
 }

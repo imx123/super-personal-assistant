@@ -9,7 +9,7 @@
  * primitives. The console never acts as a PM — accepting a Worker's result stays the PM's own decision, and the browser
  * has no button for it.
  */
-import { useEffect, useRef, useState, type ReactElement } from 'react'
+import { Fragment, useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import {
   cancelExternalSubscription, createExternalSubscription, emitSyntheticEvent, messageOf, put, read, readExternalSubscriptions,
   remove, updateExternalSubscription, write, type AuditEntry, type ConsoleProject, type ConsoleTicket,
@@ -26,6 +26,9 @@ import { MemoryKeyForm, type MemoryKeyNode } from './memory-key.tsx'
 import { AndroidPairingControl } from './phone-pairing.tsx'
 import { AndroidShortCodePanel } from './phone-pairing-code.tsx'
 import { modelKey, readPreferences } from './preferences.ts'
+// The record row lives with the other primitives; the pages and the panels beside them share it from there.
+export { LedgerRow } from './primitives.tsx'
+import { LedgerRow, Segmented, Slip, StateMark, TideTimeline, type WorkState } from './primitives.tsx'
 import { ROUTER_ATTACHMENT_BYTES, ROUTER_ATTACHMENT_COUNT, type RouterModel,
   type RouterOptions, type RouterTextAttachment } from '../shared/protocol.ts'
 
@@ -452,12 +455,6 @@ function recentActivity(entries: AuditEntry[]): AuditEntry[] {
 }
 
 /** How a Ticket's status reads on the Projects page. */
-function statusTone(status: string): string {
-  if (status === 'completed') return 'success'
-  if (status === 'failed' || status === 'stopped') return 'failure'
-  if (status === 'archived') return 'muted'
-  return ''
-}
 
 /** The status of a Ticket, in the console's own words. */
 const TICKET_STATUS: Record<string, string> = {
@@ -566,12 +563,6 @@ const APPLICATION_STATUS: Record<string, string> = {
 }
 
 /** How the console shows a delivery's state: done, broken, or still on its way. */
-function coordinationTone(status: string): string {
-  if (status === 'delivered_inbox' || status === 'consumed_turn') return 'success'
-  if (status === 'unconfirmed' || status === 'failed_permanent' || status === 'blocked_node_unavailable') return 'failure'
-  if (status === 'blocked_target_inactive' || status === 'rejected_stale_or_revoked') return 'failure'
-  return 'muted'
-}
 
 /** How the console names the kind of a coordination delivery. */
 const COORDINATION_KIND: Record<string, string> = {
@@ -584,11 +575,6 @@ const COORDINATION_KIND: Record<string, string> = {
 }
 
 /** How the console shows a denial review's state. */
-function denialTone(status: string): string {
-  if (status === 'notified') return 'success'
-  if (status === 'unconfirmed') return 'failure'
-  return 'muted'
-}
 
 /** How the console shows a stream subscription's state. */
 const STREAM_STATUS: Record<string, string> = {
@@ -614,39 +600,119 @@ function coordinationSubject(delivery: CoordinationDelivery): string {
   return parts.join(' · ')
 }
 
+
 /**
- * The deliveries of the reports a Worker and a PM made, as the console shows them.
+ * The line form of a routing's stage.
  *
- * It shows what happened to each delivery — the target, the state, the reason when there is one — and never the body of
- * the report: the stored message is the lower-trust text of the Worker or the PM, and a console that showed it would show
- * untrusted text as if it were the control plane's own.
+ * Only a target that confirmed reads as live. A message that is still on its way is not confirmed, and one the model
+ * handled is a fact that ended there rather than a delivery.
  */
-function CoordinationDeliveries(props: { deliveries: CoordinationDelivery[] }): ReactElement {
-  return (
-    <div className="router-queue" aria-label="报告投递记录">
-      <p className="quiet">协调投递（自动交接、报告、信息流摘要、拒绝审查、外部事件唤醒）投递给谁、投递到哪一步。投递正文不在这里展示。</p>
-      {props.deliveries.length === 0
-        ? <p className="empty">还没有报告投递记录。</p>
-        : <ul className="router-queue-list">
-          {props.deliveries.map(delivery => (
-            <li key={delivery.deliveryId} className={coordinationTone(delivery.status) === 'failure' ? 'failure' : ''}>
-              <span className="router-queue-text">{coordinationSubject(delivery)}</span>
-              <span className={`chip ${coordinationTone(delivery.status)}`}>
-                {COORDINATION_STATUS[delivery.status] ?? delivery.status}
-              </span>
-              <span className="quiet">
-                {' '}· 目标 {delivery.targetSessionId}（{delivery.targetRole}）
-              </span>
-              <span className="quiet">
-                {' '}· 节点 {delivery.nodeId} / {delivery.backendId}
-              </span>
-              {delivery.attemptCount > 0 ? <span className="quiet"> · 尝试 {delivery.attemptCount} 次</span> : null}
-              {delivery.error ? <span className="quiet"> · {delivery.error}</span> : null}
-            </li>
-          ))}
-        </ul>}
-    </div>
-  )
+function routeLine(stage: string): { state: WorkState; word: string } {
+  const word = ROUTE_STAGE[stage] ?? stage
+  if (stage === 'assigned') return { state: 'live', word }
+  if (stage === 'failed') return { state: 'flag', word }
+  if (stage === 'unconfirmed') return { state: 'unconfirmed', word }
+  if (stage === 'model' || stage === 'escalated') return { state: 'stopped', word }
+  return { state: 'waiting', word }
+}
+
+/** The line form of a handoff's stage: a PM that confirmed reads as live, a refusal or a failure asks for the person. */
+function handoffLine(stage: string): { state: WorkState; word: string } {
+  const word = HANDOFF_STAGE[stage] ?? stage
+  if (stage === 'assigned') return { state: 'live', word }
+  if (stage === 'failed' || stage === 'refused') return { state: 'flag', word }
+  if (stage === 'unconfirmed') return { state: 'unconfirmed', word }
+  return { state: 'waiting', word }
+}
+
+/** The line form of a Project Gate decision: a refusal is a decision that ended there, not a failure. */
+function gateLine(outcome: string): { state: WorkState; word: string } {
+  const word = GATE_OUTCOME[outcome] ?? outcome
+  if (outcome === 'created') return { state: 'live', word }
+  if (outcome === 'failed') return { state: 'flag', word }
+  if (outcome === 'creating') return { state: 'waiting', word }
+  return { state: 'stopped', word }
+}
+
+/** The line form of a denial review: a superior that was notified reads as live, an unconfirmed one does not. */
+function denialLine(status: string): { state: WorkState; word: string } {
+  const word = DENIAL_STATUS[status] ?? status
+  if (status === 'notified') return { state: 'live', word }
+  if (status === 'unconfirmed') return { state: 'unconfirmed', word }
+  return { state: 'waiting', word }
+}
+
+/** The line form of a stream subscription. */
+function streamLine(status: string): { state: WorkState; word: string } {
+  const word = STREAM_STATUS[status] ?? status
+  return status === 'active' ? { state: 'live', word } : { state: 'stopped', word }
+}
+
+/** The line form of an external event subscription. */
+function externalLine(status: string): { state: WorkState; word: string } {
+  const word = EXTERNAL_STATUS[status] ?? status
+  return status === 'active' ? { state: 'live', word } : { state: 'stopped', word }
+}
+
+/** The line form of a Project's status: only a Project that is still working reads as live. */
+function projectLine(status: string): { state: WorkState; word: string } {
+  const word = PROJECT_STATUS[status] ?? status
+  if (status === 'active') return { state: 'live', word }
+  if (status === 'paused') return { state: 'waiting', word }
+  return { state: 'stopped', word }
+}
+
+/** The line form of a Ticket's status: a Ticket that waits for a person or failed asks for the person. */
+function ticketLine(status: string): { state: WorkState; word: string } {
+  const word = TICKET_STATUS[status] ?? status
+  if (status === 'running') return { state: 'live', word }
+  if (status === 'blocked' || status === 'failed') return { state: 'flag', word }
+  if (status === 'open' || status === 'waiting') return { state: 'waiting', word }
+  return { state: 'stopped', word }
+}
+
+/**
+ * The line form of a Session's state, with what the operator's own stop did to it.
+ *
+ * A stop the node has not confirmed is never shown as a stopped Session: it reads as unconfirmed until the node says so.
+ */
+function sessionLine(session: SessionView): { state: WorkState; word: string } {
+  if (session.revokedAt !== undefined) return { state: 'stopped', word: '权限已撤销' }
+  if (session.operatorStop?.state === 'requested') return { state: 'unconfirmed', word: '停止未确认' }
+  if (session.operatorStop?.state === 'confirmed') return { state: 'stopped', word: '已停止' }
+  const word = SESSION_STATUS[session.status] ?? session.status
+  if (session.status === 'running') return { state: 'live', word }
+  if (session.status === 'starting' || session.status === 'stopping') return { state: 'waiting', word }
+  if (session.status === 'failed') return { state: 'flag', word }
+  return { state: 'stopped', word }
+}
+
+/** The line form of a scheduled task: a task whose last send failed asks for the person, whatever its switch says. */
+function planLine(plan: SchedulePlan): { state: WorkState; word: string } {
+  if (plan.lastState === 'failed') return { state: 'flag', word: '上次发送失败' }
+  return plan.enabled ? { state: 'live', word: '已启用' } : { state: 'stopped', word: '已暂停' }
+}
+
+/** The line form of one run of a scheduled task. */
+function runLine(state: string): { state: WorkState; word: string } {
+  const word = state === 'delivered' ? '已送达' : state === 'failed' ? '失败' : state === 'interrupted' ? '被中断' : '进行中'
+  if (state === 'delivered') return { state: 'live', word }
+  if (state === 'failed') return { state: 'flag', word }
+  if (state === 'interrupted') return { state: 'stopped', word }
+  return { state: 'waiting', word }
+}
+
+/** The line form of one finding of a reconciliation run: a finding that was only recorded ended there. */
+function findingLine(outcome: string): { state: WorkState; word: string } {
+  const word = outcome === 'ok' ? '已归档' : outcome === 'failed' ? '清理失败' : '仅记录'
+  if (outcome === 'ok') return { state: 'live', word }
+  if (outcome === 'failed') return { state: 'flag', word }
+  return { state: 'stopped', word }
+}
+
+/** The line form of a node's connection: a node that is not answering asks for the person. */
+function nodeLine(online: boolean): { state: WorkState; word: string } {
+  return online ? { state: 'live', word: '在线' } : { state: 'flag', word: '离线' }
 }
 
 /**
@@ -657,36 +723,29 @@ function CoordinationDeliveries(props: { deliveries: CoordinationDelivery[] }): 
  * to copy. The digest itself is never shown here: it quotes the child's own words, and the console shows the control
  * plane's facts rather than the lower-trust text of a Session.
  */
-function StreamSubscriptions(props: { subscriptions: StreamSubscription[]
+export function StreamSubscriptions(props: { subscriptions: StreamSubscription[]
   navigate: (page: string, where?: string) => void }): ReactElement {
   return (
-    <div className="router-queue" aria-label="信息流订阅记录">
+    <div className="ledger" aria-label="信息流订阅记录">
       <p className="quiet">上级订阅下级信息流的范围与状态。摘要正文不在这里展示。</p>
       {props.subscriptions.length === 0
         ? <p className="empty">还没有信息流订阅。</p>
-        : <ul className="router-queue-list">
+        : <ul className="ledger-list">
           {props.subscriptions.map(subscription => (
-            <li key={subscription.subscriptionId} className={subscription.status === 'terminal' ? 'failure' : ''}>
-              <span className="router-queue-text">
-                {subscription.subscriberRole} {subscription.subscriberSessionId} → {subscription.targetRole}{' '}
-                {subscription.targetSessionId}
-              </span>
-              <span className={`chip ${subscription.status === 'active' ? 'success' : 'muted'}`}>
-                {STREAM_STATUS[subscription.status] ?? subscription.status}
-              </span>
-              <span className="quiet"> · 间隔 {subscription.intervalSeconds}s</span>
-              {subscription.targetTicketId ? <span className="quiet"> · 工单 {subscription.targetTicketId}</span> : null}
-              {subscription.targetAssignmentId
-                ? <span className="quiet"> · 执行 {subscription.targetAssignmentId}</span> : null}
-              {subscription.digestStatus
-                ? <span className="quiet"> · 摘要 {STREAM_DIGEST_STATUS[subscription.digestStatus] ?? subscription.digestStatus}</span>
-                : null}
-              {subscription.reason ? <span className="quiet"> · {subscription.reason}</span> : null}
-              <button type="button" className="action"
-                onClick={() => props.navigate('sessions', subscription.targetSessionId)}>
-                打开会话详情
-              </button>
-            </li>
+            <LedgerRow key={subscription.subscriptionId}
+              title={`${subscription.subscriberRole} ${subscription.subscriberSessionId} → ${subscription.targetRole} ${subscription.targetSessionId}`}
+              line={streamLine(subscription.status)}
+              facts={[
+                `间隔 ${subscription.intervalSeconds} 秒`,
+                subscription.targetTicketId ? `工单 ${subscription.targetTicketId}` : null,
+                subscription.targetAssignmentId ? `执行 ${subscription.targetAssignmentId}` : null,
+                subscription.digestStatus
+                  ? `摘要 ${STREAM_DIGEST_STATUS[subscription.digestStatus] ?? subscription.digestStatus}`
+                  : null,
+                subscription.reason || null,
+              ]}
+              actions={<button type="button" className="action"
+                onClick={() => props.navigate('sessions', subscription.targetSessionId)}>打开会话详情</button>} />
           ))}
         </ul>}
     </div>
@@ -814,18 +873,110 @@ function externalEmitWording(result: unknown): string {
  * plane's own simulated sources. The two-layer delivery is an explicit opt-in: the checkbox says what it turns on, the
  * rate warning says what it costs, and the direct delivery stays what a subscription gets when the box is not ticked.
  */
-function ExternalSubscriptions(props: { subscriptions: ExternalSubscription[]; dispositions: ExternalDisposition[];
+export function ExternalSubscriptions(props: { subscriptions: ExternalSubscription[]; dispositions: ExternalDisposition[];
   sessions: SessionView[]; refresh: () => void }): ReactElement {
+  const rowAction = useAction(props.refresh)
+  const [retarget, setRetarget] = useState<Record<string, string>>({})
+  const busy = rowAction.state.busy
+
+  // The last disposition of each subscription: what the events it saw really did. A control plane that does not have
+  // the dispositions yet shows none, and the panel says so rather than inventing one.
+  const recent = new Map<string, ExternalDisposition>()
+  for (const disposition of props.dispositions) {
+    const known = recent.get(disposition.subscriptionId)
+    if (!known || disposition.at > known.at) recent.set(disposition.subscriptionId, disposition)
+  }
+
+  const cancel = (subscriptionId: string): void => {
+    if (rowAction.state.busy) return
+    rowAction.run(async () => { await cancelExternalSubscription(subscriptionId) }, '外部事件订阅已取消')
+  }
+
+  const changeTarget = (subscriptionId: string): void => {
+    const sessionId = retarget[subscriptionId] ?? ''
+    if (rowAction.state.busy || sessionId === '') return
+    rowAction.run(async () => { await updateExternalSubscription(subscriptionId, { targetSessionId: sessionId }) },
+      '目标会话已更新')
+  }
+
+  return (
+    <div className="ledger" aria-label="外部事件订阅记录">
+        <p className="quiet">
+          外部观察源的事件与它们唤醒的会话：源、事件类型、载荷必须满足的字段条件、目标会话与状态。两层路由没有固定目标，由 Router 分流。事件的载荷不在这里展示，只看最近一次处置的结果。
+        </p>
+        {props.subscriptions.length === 0
+          ? <p className="empty">还没有外部事件订阅。</p>
+          : <ul className="ledger-list">
+            {props.subscriptions.map(subscription => {
+              const disposition = recent.get(subscription.subscriptionId)
+              const label = EXTERNAL_SOURCES.find(item => item.id === subscription.sourceId)?.label ?? subscription.sourceId
+              const dual = isDualLayer(subscription)
+              return (
+                <LedgerRow key={subscription.subscriptionId}
+                  title={`${label} · ${subscription.eventTypes.join('、')}`}
+                  line={externalLine(subscription.status)}
+                  facts={[
+                    subscription.fields.map(field =>
+                      `${field.path} ${EXTERNAL_FIELD_OP[field.op] ?? field.op}「${field.value}」`).join('；') || null,
+                    dual ? '目标：没有固定目标（由 Router 分流）' : `目标：${subscription.targetRole} ${subscription.targetSessionId}`,
+                    `投递：${EXTERNAL_DELIVERY_MODE[subscription.deliveryMode] ?? subscription.deliveryMode}`,
+                    externalRateWording(subscription),
+                    `归属：${externalOwnerWording(subscription)}`,
+                    `已限流 ${subscription.throttledCount ?? 0} 次`,
+                    `重复 ${subscription.duplicateCount ?? 0} 次`,
+                    subscription.routeHint ? `路由提示：${subscription.routeHint}` : null,
+                    `最近处置：${disposition
+                      ? `${EXTERNAL_DISPOSITION_STATUS[disposition.status] ?? disposition.status}`
+                        + `${disposition.reason ? `（${disposition.reason}）` : ''} · ${stampOf(disposition.at)}`
+                      : '暂无记录'}${subscription.reason ? ` · ${subscription.reason}` : ''}`,
+                  ]}
+                  actions={subscription.status === 'active' ? (
+                    <>
+                      {dual ? null : (
+                        <>
+                          <select aria-label={`订阅 ${subscription.subscriptionId} 的目标会话`}
+                            value={retarget[subscription.subscriptionId] ?? subscription.targetSessionId}
+                            disabled={busy}
+                            onChange={event => setRetarget(current =>
+                              ({ ...current, [subscription.subscriptionId]: event.target.value }))}>
+                            {props.sessions.map(session => (
+                              <option key={session.sessionId} value={session.sessionId} disabled={session.deliverable === false}>
+                                {SESSION_ROLE[session.role] ?? session.role} {session.sessionId}
+                                {session.deliverable === false ? '（不可投递）' : ''}
+                              </option>
+                            ))}
+                          </select>
+                          <button type="button" className="action" disabled={busy}
+                            onClick={() => changeTarget(subscription.subscriptionId)}>更新目标</button>
+                        </>
+                      )}
+                      <button type="button" className="action danger" disabled={busy}
+                        onClick={() => cancel(subscription.subscriptionId)}>取消订阅</button>
+                    </>
+                  ) : null} />
+              )
+            })}
+          </ul>}
+        <ActionLine state={rowAction.state} />
+      </div>
+  )
+}
+
+/**
+ * The two forms that write to the external event sources: a new subscription and a synthetic event.
+ *
+ * They live in the settings, beside the other things an operator sets up once, so the home page stays what it is
+ * for: what the control plane is doing today.
+ */
+export function ExternalForms(props: { sessions: SessionView[]; refresh: () => void }): ReactElement {
   const createAction = useAction(props.refresh)
   const injectAction = useAction(props.refresh)
-  const rowAction = useAction(props.refresh)
   const [sourceId, setSourceId] = useState('synthetic-group-chat')
   const [groupId, setGroupId] = useState('demo-group-1')
   const [keyword, setKeyword] = useState('示例')
   const [target, setTarget] = useState('')
   const [dualLayer, setDualLayer] = useState(false)
   const [routeHint, setRouteHint] = useState('')
-  const [retarget, setRetarget] = useState<Record<string, string>>({})
   const [emitSourceId, setEmitSourceId] = useState('synthetic-group-chat')
   const [emitGroupId, setEmitGroupId] = useState('demo-group-1')
   const [emitText, setEmitText] = useState('示例消息：这是一条模拟事件')
@@ -836,21 +987,12 @@ function ExternalSubscriptions(props: { subscriptions: ExternalSubscription[]; d
   // A Session that cannot be messaged is not a target: the control plane would refuse it, so the console says so
   // instead of offering it.
   const deliverable = props.sessions.filter(session => session.deliverable !== false)
-  const busy = createAction.state.busy || injectAction.state.busy || rowAction.state.busy
 
   // The target of a new subscription is the first Session that may still be messaged; the operator may pick another.
   useEffect(() => {
     if (target !== '' || deliverable.length === 0) return
     setTarget(deliverable[0]!.sessionId)
   }, [target, deliverable])
-
-  // The last disposition of each subscription: what the events it saw really did. A control plane that does not have
-  // the dispositions yet shows none, and the panel says so rather than inventing one.
-  const recent = new Map<string, ExternalDisposition>()
-  for (const disposition of props.dispositions) {
-    const known = recent.get(disposition.subscriptionId)
-    if (!known || disposition.at > known.at) recent.set(disposition.subscriptionId, disposition)
-  }
 
   const create = (): void => {
     if (createAction.state.busy) return
@@ -901,99 +1043,8 @@ function ExternalSubscriptions(props: { subscriptions: ExternalSubscription[]; d
     }), externalEmitWording)
   }
 
-  const cancel = (subscriptionId: string): void => {
-    if (rowAction.state.busy) return
-    rowAction.run(async () => { await cancelExternalSubscription(subscriptionId) }, '外部事件订阅已取消')
-  }
-
-  const changeTarget = (subscriptionId: string): void => {
-    const sessionId = retarget[subscriptionId] ?? ''
-    if (rowAction.state.busy || sessionId === '') return
-    rowAction.run(async () => { await updateExternalSubscription(subscriptionId, { targetSessionId: sessionId }) },
-      '目标会话已更新')
-  }
-
   return (
     <>
-      <div className="router-queue" aria-label="外部事件订阅记录">
-        <p className="quiet">
-          外部观察源的事件与它们唤醒的会话：源、事件类型、载荷必须满足的字段条件、目标会话与状态。两层路由没有固定目标，由 Router 分流。事件的载荷不在这里展示，只看最近一次处置的结果。
-        </p>
-        {props.subscriptions.length === 0
-          ? <p className="empty">还没有外部事件订阅。</p>
-          : <ul className="router-queue-list external-list">
-            {props.subscriptions.map(subscription => {
-              const disposition = recent.get(subscription.subscriptionId)
-              const label = EXTERNAL_SOURCES.find(item => item.id === subscription.sourceId)?.label ?? subscription.sourceId
-              const dual = isDualLayer(subscription)
-              return (
-                <li key={subscription.subscriptionId}>
-                  <span className="external-main">
-                    <span className="external-line">{label} · {subscription.eventTypes.join('、')}</span>
-                    <span className="external-rules">
-                      {subscription.fields.map(field => (
-                        <span className="external-rule" key={`${field.path}:${field.op}:${field.value}`}>
-                          {field.path} {EXTERNAL_FIELD_OP[field.op] ?? field.op} 「{field.value}」
-                        </span>
-                      ))}
-                    </span>
-                    <span className="quiet">
-                      {dual
-                        ? '目标：没有固定目标（由 Router 分流）'
-                        : `目标：${subscription.targetRole} ${subscription.targetSessionId}`}
-                      {' · '}投递：{EXTERNAL_DELIVERY_MODE[subscription.deliveryMode] ?? subscription.deliveryMode}
-                      {' · '}{externalRateWording(subscription)}
-                    </span>
-                    <span className="quiet">
-                      归属：{externalOwnerWording(subscription)}
-                      {' · '}已限流 {subscription.throttledCount ?? 0} 次
-                      {' · '}重复 {subscription.duplicateCount ?? 0} 次
-                    </span>
-                    {subscription.routeHint
-                      ? <span className="quiet"> · 路由提示：{subscription.routeHint}</span>
-                      : null}
-                    <span className="quiet">
-                      最近处置：{disposition
-                        ? `${EXTERNAL_DISPOSITION_STATUS[disposition.status] ?? disposition.status}`
-                          + `${disposition.reason ? `（${disposition.reason}）` : ''} · ${stampOf(disposition.at)}`
-                        : '暂无记录'}
-                      {subscription.reason ? ` · ${subscription.reason}` : ''}
-                    </span>
-                  </span>
-                  <span className={`chip ${subscription.status === 'active' ? 'success' : 'muted'}`}>
-                    {EXTERNAL_STATUS[subscription.status] ?? subscription.status}
-                  </span>
-                  {subscription.status === 'active' ? (
-                    <div className="detail-actions external-actions">
-                      {dual ? null : (
-                        <>
-                          <select aria-label={`订阅 ${subscription.subscriptionId} 的目标会话`}
-                            value={retarget[subscription.subscriptionId] ?? subscription.targetSessionId}
-                            disabled={busy}
-                            onChange={event => setRetarget(current =>
-                              ({ ...current, [subscription.subscriptionId]: event.target.value }))}>
-                            {props.sessions.map(session => (
-                              <option key={session.sessionId} value={session.sessionId} disabled={session.deliverable === false}>
-                                {SESSION_ROLE[session.role] ?? session.role} {session.sessionId}
-                                {session.deliverable === false ? '（不可投递）' : ''}
-                              </option>
-                            ))}
-                          </select>
-                          <button type="button" className="action" disabled={busy}
-                            onClick={() => changeTarget(subscription.subscriptionId)}>更新目标</button>
-                        </>
-                      )}
-                      <button type="button" className="action danger" disabled={busy}
-                        onClick={() => cancel(subscription.subscriptionId)}>取消订阅</button>
-                    </div>
-                  ) : null}
-                </li>
-              )
-            })}
-          </ul>}
-        <ActionLine state={rowAction.state} />
-      </div>
-
       <div className="panel padded">
         <h3>新建外部事件订阅</h3>
         <p className="quiet">
@@ -1118,30 +1169,6 @@ function ExternalSubscriptions(props: { subscriptions: ExternalSubscription[]; d
   )
 }
 
-/**
- * The messages a person sent to the Router, as the console shows them.
- *
- * The home page and the Router's own Session show the same list, because they are the same queue: what one page shows
- * the other shows too, so a reloaded page explains the wait instead of hiding it.
- */
-function RouterQueue(props: { entries: RouterQueueEntry[]; id: string }): ReactElement {
-  return (
-    <div className="router-queue" id={props.id} aria-label="发给 Router 的排队消息">
-      <p className="quiet">发给 Router 的消息（按发送顺序；排队中的会在当前回合结束后自动交给下一轮）</p>
-      <ul className="router-queue-list">
-        {props.entries.map(entry => (
-          <li key={entry.id} className={entry.state === 'failed' ? 'failure' : ''}>
-            <span className="router-queue-text">{entry.text}</span>
-            <span className={`chip ${entry.state === 'failed' ? 'failure' : entry.state === 'read' ? 'success' : 'muted'}`}>
-              {QUEUE_STATE[entry.state] ?? entry.state}
-            </span>
-            {entry.error ? <span className="quiet"> · {entry.error}</span> : null}
-          </li>
-        ))}
-      </ul>
-    </div>
-  )
-}
 
 /**
  * The routings the Fast Router made, as the console shows them.
@@ -1152,44 +1179,44 @@ function RouterQueue(props: { entries: RouterQueueEntry[]; id: string }): ReactE
  * never shows a Worker as running before the node says so. A message the model handles reads as such, with the reason the
  * rules left it alone: a conversation, an ambiguity or a rule that was not sure enough.
  */
-function RouterRoutes(props: { receipts: FastRouteReceipt[]; id: string }): ReactElement {
+export function RouterRoutes(props: { receipts: FastRouteReceipt[]; id: string }): ReactElement {
   const fast = props.receipts.filter(receipt => receipt.path !== 'model')
   const model = props.receipts.filter(receipt => receipt.path === 'model')
   return (
     <>
       {fast.length ? (
-        <div className="router-queue" id={props.id} aria-label="快路由的处理结果">
+        <div className="ledger" id={props.id} aria-label="快路由的处理结果">
           <p className="quiet">快路由直接处理的消息（没有进入 Router 对话）</p>
-          <ul className="router-queue-list">
+          <ul className="ledger-list">
             {fast.map(receipt => (
-              <li key={receipt.requestId} className={receipt.stage === 'failed' ? 'failure' : ''}>
-                <span className="router-queue-text">{receipt.text}</span>
-                <span className={`chip ${receipt.stage === 'failed' ? 'failure' : receipt.stage === 'assigned' ? 'success' : 'muted'}`}>
-                  {ROUTE_OUTCOME[receipt.outcome] ?? receipt.outcome}
-                </span>
-                <span className="quiet"> · {ROUTE_STAGE[receipt.stage] ?? receipt.stage}</span>
-                {receipt.target ? <span className="quiet"> · {receipt.target.kind === 'ticket' ? '工单' : '项目'} {receipt.target.title || receipt.target.id}</span> : null}
-                {receipt.targetNodeId ? <span className="quiet"> · 节点 {receipt.targetNodeName || receipt.targetNodeId}</span> : null}
-                {receipt.ticketId ? <span className="quiet"> · 工单 {receipt.ticketId}</span> : null}
-                {receipt.sessionId ? <span className="quiet"> · 会话 {receipt.sessionId}{receipt.sessionStatus ? `（${SESSION_STATUS[receipt.sessionStatus] ?? receipt.sessionStatus}）` : ''}</span> : null}
-                {receipt.answer ? <span className="quiet"> · {receipt.answer}</span> : null}
-                {receipt.error ? <span className="quiet"> · {receipt.error}</span> : null}
-              </li>
+              <LedgerRow key={receipt.requestId} title={receipt.text} line={routeLine(receipt.stage)}
+                facts={[
+                  ROUTE_OUTCOME[receipt.outcome] ?? receipt.outcome,
+                  receipt.target
+                    ? `${receipt.target.kind === 'ticket' ? '工单' : '项目'} ${receipt.target.title || receipt.target.id}`
+                    : null,
+                  receipt.targetNodeId ? `节点 ${receipt.targetNodeName || receipt.targetNodeId}` : null,
+                  receipt.ticketId ? `工单 ${receipt.ticketId}` : null,
+                  receipt.sessionId
+                    ? `会话 ${receipt.sessionId}${receipt.sessionStatus ? `（${SESSION_STATUS[receipt.sessionStatus] ?? receipt.sessionStatus}）` : ''}`
+                    : null,
+                  receipt.answer || null,
+                  receipt.error || null,
+                ]} />
             ))}
           </ul>
         </div>
       ) : null}
       {model.length ? (
-        <div className="router-queue" id={`${props.id}-model`} aria-label="交给高层 Router 的消息">
+        <div className="ledger" id={`${props.id}-model`} aria-label="交给高层 Router 的消息">
           <p className="quiet">交给高层 Router 的消息（同一个 router.v1 会话，由模型处理）</p>
-          <ul className="router-queue-list">
-            {model.map(receipt => (
-              <li key={receipt.requestId}>
-                <span className="router-queue-text">{receipt.text}</span>
-                <span className="chip muted">{ROUTE_OUTCOME[receipt.outcome] ?? receipt.outcome}</span>
-                <span className="quiet"> · {receipt.detail}</span>
-              </li>
-            ))}
+          <ul className="ledger-list">
+            {model.map(receipt => {
+              const line: { state: WorkState; word: string } = {
+                state: 'stopped', word: ROUTE_OUTCOME[receipt.outcome] ?? receipt.outcome,
+              }
+              return <LedgerRow key={receipt.requestId} title={receipt.text} line={line} facts={[receipt.detail]} />
+            })}
           </ul>
         </div>
       ) : null}
@@ -1205,26 +1232,24 @@ function RouterRoutes(props: { receipts: FastRouteReceipt[]; id: string }): Reac
  * reads as confirmed, a delivery the node did not acknowledge reads as unconfirmed, and a decision the control plane
  * refused reads as a refusal with the reason — so a person can see that nothing was sent and why.
  */
-function RouterHandoffs(props: { records: RouterHandoffRecord[]; id: string }): ReactElement {
+export function RouterHandoffs(props: { records: RouterHandoffRecord[]; id: string }): ReactElement {
   return (
-    <div className="router-queue" id={props.id} aria-label="高层 Router 交给项目 PM 的工作">
+    <div className="ledger" id={props.id} aria-label="高层 Router 交给项目 PM 的工作">
       <p className="quiet">高层 Router 交给项目 PM 的工作（无需人工确认）</p>
-      <ul className="router-queue-list">
+      <ul className="ledger-list">
         {props.records.map(record => (
-          <li key={record.requestId} className={record.stage === 'failed' || record.stage === 'refused' ? 'failure' : ''}>
-            <span className="router-queue-text">{record.text}</span>
-            <span className={`chip ${record.stage === 'assigned' ? 'success' : record.stage === 'failed' || record.stage === 'refused' ? 'failure' : 'muted'}`}>
-              {HANDOFF_OUTCOME[record.kind] ?? record.kind}
-            </span>
-            <span className="quiet"> · {HANDOFF_STAGE[record.stage] ?? record.stage}</span>
-            {record.projectTitle || record.projectId ? <span className="quiet"> · 项目 {record.projectTitle || record.projectId}</span> : null}
-            {record.pmSessionId ? <span className="quiet"> · PM 会话 {record.pmSessionId}{record.pmStatus ? `（${SESSION_STATUS[record.pmStatus] ?? record.pmStatus}）` : ''}</span> : null}
-            {record.instruction ? <span className="quiet"> · {record.stage === 'assigned' ? '送达内容' : '拟交内容'}：{record.instruction}</span> : null}
-            {record.rationale ? <span className="quiet"> · 依据：{record.rationale}</span> : null}
-            {record.stage === 'refused' || record.stage === 'failed' || record.stage === 'unconfirmed'
-              ? <span className="quiet"> · {record.detail}</span> : null}
-            {record.error ? <span className="quiet"> · {record.error}</span> : null}
-          </li>
+          <LedgerRow key={record.requestId} title={record.text} line={handoffLine(record.stage)}
+            facts={[
+              HANDOFF_OUTCOME[record.kind] ?? record.kind,
+              record.projectTitle || record.projectId ? `项目 ${record.projectTitle || record.projectId}` : null,
+              record.pmSessionId
+                ? `PM 会话 ${record.pmSessionId}${record.pmStatus ? `（${SESSION_STATUS[record.pmStatus] ?? record.pmStatus}）` : ''}`
+                : null,
+              record.instruction ? `${record.stage === 'assigned' ? '送达内容' : '拟交内容'}：${record.instruction}` : null,
+              record.rationale ? `依据：${record.rationale}` : null,
+              record.stage === 'refused' || record.stage === 'failed' || record.stage === 'unconfirmed' ? record.detail : null,
+              record.error || null,
+            ]} />
         ))}
       </ul>
     </div>
@@ -1238,31 +1263,29 @@ function RouterHandoffs(props: { records: RouterHandoffRecord[]; id: string }): 
  * Project really was created — the Project and the PM that belong to it. A refusal shows the condition that failed, so a
  * person can see that nothing was created and why.
  */
-function ProjectGates(props: { records: ProjectGateRecord[]; id: string }): ReactElement {
+export function ProjectGates(props: { records: ProjectGateRecord[]; id: string }): ReactElement {
   return (
-    <div className="router-queue" id={props.id} aria-label="自动建项目的判定">
+    <div className="ledger" id={props.id} aria-label="自动建项目的判定">
       <p className="quiet">自动建项目的判定</p>
-      <ul className="router-queue-list">
+      <ul className="ledger-list">
         {props.records.map(record => (
-          <li key={`${record.requestId}-${record.attempt}`} className={record.outcome === 'refused' ? 'failure' : ''}>
-            <span className="router-queue-text">{record.text}</span>
-            <span className={`chip ${record.outcome === 'created' ? 'success' : record.outcome === 'refused' ? 'failure' : 'muted'}`}>
-              {GATE_OUTCOME[record.outcome] ?? record.outcome}
-            </span>
-            <span className="quiet"> · {record.detail}</span>
-            {record.conditions.length ? (
-              <span className="quiet"> · {record.conditions.map(finding =>
-                `${GATE_CONDITION[finding.condition] ?? finding.condition}：${finding.met ? '成立' : '不成立'}`).join('；')}</span>
-            ) : null}
-            {record.modules.length ? (
-              <span className="quiet"> · 模块 {record.modules.map(module =>
-                `${module.name}（本人原话：${module.anchor || '无'}）`).join('；')}</span>
-            ) : null}
-            {record.projectId ? <span className="quiet"> · 项目 {record.title || record.projectId}</span> : null}
-            {record.pmSessionId ? <span className="quiet"> · PM 会话 {record.pmSessionId}{record.pmStatus ? `（${SESSION_STATUS[record.pmStatus] ?? record.pmStatus}）` : ''}</span> : null}
-            {record.pmStatus === 'unconfirmed' ? <span className="quiet"> · PM 未确认启动{record.error ? `：${record.error}` : ''}</span> : null}
-            {record.existingProject ? <span className="quiet"> · 已有项目 {record.existingProject.title}</span> : null}
-          </li>
+          <LedgerRow key={`${record.requestId}-${record.attempt}`} title={record.text} line={gateLine(record.outcome)}
+            facts={[
+              record.detail,
+              record.conditions.length
+                ? record.conditions.map(finding =>
+                  `${GATE_CONDITION[finding.condition] ?? finding.condition}：${finding.met ? '成立' : '不成立'}`).join('；')
+                : null,
+              record.modules.length
+                ? `模块 ${record.modules.map(module => `${module.name}（本人原话：${module.anchor || '无'}）`).join('；')}`
+                : null,
+              record.projectId ? `项目 ${record.title || record.projectId}` : null,
+              record.pmSessionId
+                ? `PM 会话 ${record.pmSessionId}${record.pmStatus ? `（${SESSION_STATUS[record.pmStatus] ?? record.pmStatus}）` : ''}`
+                : null,
+              record.pmStatus === 'unconfirmed' ? `PM 未确认启动${record.error ? `：${record.error}` : ''}` : null,
+              record.existingProject ? `已有项目 ${record.existingProject.title}` : null,
+            ]} />
         ))}
       </ul>
     </div>
@@ -1308,6 +1331,235 @@ const REVIEW_STATE: Record<string, string> = {
  * The control plane sends routine work to a Project's PM and the page shows the delivery receipt. Explicit relay
  * proposals wait for the person to confirm or cancel them in the console.
  */
+/**
+ * One chain of work as the home page reads it: a waybill row, and one curve of the tide timeline.
+ *
+ * The chain is a record the control plane itself keeps — a delivery, a message waiting for the Router, an authorization
+ * application — so its state is the control plane's own word and never a guess. What a report said is not here.
+ */
+interface Chain {
+  key: string
+  no: string
+  subject: string
+  owner: string
+  line: { state: WorkState; word: string }
+  at: string
+  scan: string
+  level: number
+  terminal: boolean
+  fields: { label: string; value: string }[]
+  log: { at: string; text: string; tone?: 'current' | 'flag' }[]
+}
+
+/** How far a delivery has got, as a level the timeline can draw. */
+const DELIVERY_LEVEL: Record<string, number> = {
+  accepted_pending: 0.15, deferred_for_resume: 0.1, dispatching: 0.5, delivered_inbox: 0.8, consumed_turn: 1,
+  unconfirmed: 0.6, blocked_target_inactive: 0.4, blocked_node_unavailable: 0.4, rejected_stale_or_revoked: 0.4,
+  failed_permanent: 0.4, superseded: 0.3,
+}
+
+/** How far a message to the Router has got. */
+const QUEUE_LEVEL: Record<string, number> = {
+  queued: 0.1, sending: 0.4, sent: 0.6, read: 1, routed: 1, failed: 0.4, unconfirmed: 0.6,
+}
+
+/** The line form and the word of a delivery's state. The word is the control plane's own; the line only repeats it. */
+function deliveryLine(status: string): { state: WorkState; word: string } {
+  const word = COORDINATION_STATUS[status] ?? status
+  if (status === 'delivered_inbox' || status === 'consumed_turn') return { state: 'live', word }
+  if (status === 'accepted_pending' || status === 'deferred_for_resume') return { state: 'waiting', word }
+  if (status === 'dispatching' || status === 'unconfirmed') return { state: 'unconfirmed', word }
+  if (status === 'failed_permanent' || status === 'blocked_node_unavailable') return { state: 'flag', word }
+  return { state: 'stopped', word }
+}
+
+function queueLine(state: string): { state: WorkState; word: string } {
+  const word = QUEUE_STATE[state] ?? state
+  if (state === 'read' || state === 'routed') return { state: 'live', word }
+  if (state === 'queued') return { state: 'waiting', word }
+  if (state === 'sending' || state === 'sent' || state === 'unconfirmed') return { state: 'unconfirmed', word }
+  return { state: 'flag', word }
+}
+
+function applicationLine(status: string): { state: WorkState; word: string } {
+  const word = APPLICATION_STATUS[status] ?? status
+  if (status === 'pending') return { state: 'flag', word }
+  if (status === 'acknowledged') return { state: 'live', word }
+  return { state: 'stopped', word }
+}
+
+/** The chains of work the control plane's own records show, newest first. */
+function chainsOf(deliveries: CoordinationDelivery[], queue: RouterQueueEntry[],
+  applications: DenialAuthorization[]): Chain[] {
+  const chains: Chain[] = []
+  for (const delivery of deliveries) {
+    const line = deliveryLine(delivery.status)
+    chains.push({
+      key: `delivery-${delivery.deliveryId}`,
+      no: delivery.deliveryId.slice(0, 8),
+      subject: coordinationSubject(delivery),
+      owner: delivery.targetSessionId === '' ? '—' : `${delivery.targetRole} · ${delivery.targetSessionId}`,
+      line,
+      at: delivery.at,
+      scan: delivery.error !== '' ? delivery.error : delivery.evidence !== '' ? delivery.evidence : line.word,
+      level: DELIVERY_LEVEL[delivery.status] ?? 0.3,
+      terminal: delivery.status !== 'accepted_pending' && delivery.status !== 'dispatching' && delivery.status !== 'deferred_for_resume',
+      fields: [
+        { label: '投递', value: delivery.deliveryId },
+        { label: '来源会话', value: delivery.sourceSessionId || '—' },
+        { label: '目标会话', value: delivery.targetSessionId || '—' },
+        { label: '节点', value: `${delivery.nodeId} / ${delivery.backendId}` },
+        { label: '工单', value: delivery.ticketId || '—' },
+        { label: '尝试次数', value: String(delivery.attemptCount) },
+      ],
+      log: [
+        ...(delivery.dispatchedAt !== '' ? [{ at: timeOf(delivery.dispatchedAt), text: '已发出' }] : []),
+        { at: timeOf(delivery.at), text: '控制面已受理', tone: 'current' as const },
+      ],
+    })
+  }
+  for (const entry of queue) {
+    const line = queueLine(entry.state)
+    chains.push({
+      key: `queue-${entry.id}`,
+      no: (entry.requestId || entry.id).slice(0, 8),
+      subject: entry.text.length > 60 ? `${entry.text.slice(0, 60)}…` : entry.text,
+      owner: 'Router',
+      line,
+      at: entry.at,
+      scan: entry.error !== undefined && entry.error !== '' ? entry.error : line.word,
+      level: QUEUE_LEVEL[entry.state] ?? 0.3,
+      terminal: entry.state !== 'queued' && entry.state !== 'sending' && entry.state !== 'sent',
+      fields: [
+        { label: '消息', value: entry.id },
+        { label: 'Router 请求', value: entry.requestId || '—' },
+        { label: '附件', value: entry.attachments?.length ? entry.attachments.join('、') : '无' },
+      ],
+      log: [{ at: timeOf(entry.at), text: '已交给控制面', tone: 'current' as const }],
+    })
+  }
+  for (const application of applications.filter(item => item.status === 'pending')) {
+    const line = applicationLine(application.status)
+    chains.push({
+      key: `application-${application.applicationId}`,
+      no: application.applicationId.slice(0, 8),
+      subject: `权限授权申请 · ${application.toolName}`,
+      owner: `${application.applicantRole} · ${application.applicantSessionId}`,
+      line,
+      at: application.requestedAt,
+      scan: line.word,
+      level: 0.3,
+      terminal: false,
+      fields: [
+        { label: '申请', value: application.applicationId },
+        { label: '审查', value: application.reviewId },
+        { label: '被拒工具', value: application.toolName },
+        { label: '原因', value: application.reasonCode },
+        { label: '窗口内拒绝次数', value: String(application.denialCount) },
+        { label: '工单', value: application.ticketId || '—' },
+      ],
+      log: [{ at: timeOf(application.requestedAt), text: '上级提出申请，等待你决定', tone: 'flag' as const }],
+    })
+  }
+  return chains.sort((left, right) => Date.parse(right.at) - Date.parse(left.at))
+}
+
+/**
+ * Today's work: the tide timeline of every chain, and the waybill table under it.
+ *
+ * A row expands in place into its own waybill. Nothing here is a summary of a report: a chain is a record the control
+ * plane keeps, and its state is that record's own word.
+ */
+export function TodayWork(props: { deliveries: CoordinationDelivery[]; queue: RouterQueueEntry[];
+  applications: DenialAuthorization[];
+  /** Where the decisions the person owns are made, so a row that waits for one leads straight to them. */
+  decideTargetId?: string }): ReactElement {
+  const [filter, setFilter] = useState('')
+  const [onlyFlag, setOnlyFlag] = useState(false)
+  const [open, setOpen] = useState('')
+  const chains = chainsOf(props.deliveries, props.queue, props.applications)
+  const needle = filter.trim().toLowerCase()
+  const shown = chains.filter(chain => (!onlyFlag || chain.line.state === 'flag')
+    && (needle === '' || `${chain.no} ${chain.subject} ${chain.owner} ${chain.line.word}`.toLowerCase().includes(needle)))
+  const dayStart = new Date()
+  dayStart.setHours(0, 0, 0, 0)
+  const from = dayStart.getTime()
+  const to = from + 24 * 60 * 60 * 1000
+  const now = Date.now()
+  const flagged = chains.filter(chain => chain.line.state === 'flag').length
+  const tide = chains.slice(0, 6).map(chain => {
+    const started = Date.parse(chain.at) || from
+    const ended = chain.terminal ? started : now
+    return {
+      name: chain.subject.length > 16 ? `${chain.subject.slice(0, 16)}…` : chain.subject,
+      points: [[started, 0.05], [ended, chain.level]] as Array<[number, number]>,
+      // Beyond its acceptance nothing about a chain still on its way is confirmed, so the curve is dashed from there.
+      unconfirmedFrom: chain.terminal ? undefined : started,
+      flagAt: chain.line.state === 'flag' ? started : undefined,
+    }
+  })
+  return (
+    <section className="section" aria-label="今天的工作链">
+      <div className="section-heading">
+        <span className="quiet">{chains.length} 条工作链 · {flagged} 条需要你处理</span>
+      </div>
+      <TideTimeline from={from} to={to} now={now} nowLabel={`现在 ${timeOf(new Date(now).toISOString())}`}
+        ticks={['00:00', '06:00', '12:00', '18:00', '24:00']} chains={tide} />
+      <div className="toolbar">
+        <input value={filter} onChange={event => setFilter(event.target.value)} aria-label="筛选今天的工作"
+          placeholder="按单号、工作或归属筛选" />
+        <Segmented label="显示范围" value={onlyFlag ? 'flag' : 'all'} onChange={value => setOnlyFlag(value === 'flag')}
+          options={[{ value: 'all', label: '全部' }, { value: 'flag', label: '需要我处理' }]} />
+        <span className="quiet">按最近一次扫描排序</span>
+      </div>
+      {shown.length === 0
+        ? <p className="empty">{chains.length === 0
+          ? '今天还没有工作链。发给 Router 的消息、Worker 与 PM 的报告、等待你决定的授权申请会出现在这里。'
+          : '没有符合筛选条件的工作链。'}</p>
+        : <table className="slips">
+          <thead>
+            <tr><th>单号</th><th>工作</th><th>归属</th><th>最近一次扫描</th><th><span className="sr-only">操作</span></th></tr>
+          </thead>
+          <tbody>
+            {shown.map(chain => (
+              <Fragment key={chain.key}>
+                <tr>
+                  <td data-label="单号" className="slip-no">{chain.no}</td>
+                  <td data-label="工作">{chain.subject}</td>
+                  <td data-label="归属">{chain.owner}</td>
+                  <td data-label="最近一次扫描" className="scan-cell">
+                    <StateMark state={chain.line.state} word={chain.line.word} />
+                    <span className="scan-line"><span className="scan-time">{timeOf(chain.at)}</span> · {chain.scan}</span>
+                  </td>
+                  <td className="slips-action">
+                    {chain.line.state === 'flag'
+                      ? <button type="button" className="action primary" aria-expanded={open === chain.key}
+                        onClick={() => {
+                          // An authorization application is decided where the decision is recorded, with its own
+                          // confirmation; anything else that asks for the person is looked at in place.
+                          const decided = chain.key.startsWith('application-') && props.decideTargetId
+                            ? document.getElementById(props.decideTargetId) : null
+                          if (decided) { decided.scrollIntoView({ block: 'start' }); return }
+                          setOpen(open === chain.key ? '' : chain.key)
+                        }}>{open === chain.key ? '收起' : '去决定'}</button>
+                      : <button type="button" className="action" aria-expanded={open === chain.key}
+                        onClick={() => setOpen(open === chain.key ? '' : chain.key)}>{open === chain.key ? '收起' : '展开'}</button>}
+                  </td>
+                </tr>
+                {open === chain.key
+                  ? <tr className="slips-detail"><td colSpan={5}>
+                    <Slip no={chain.no} title={chain.subject} fields={chain.fields} log={chain.log}
+                      note="面单只记录控制面自己的事实；报告正文不在这里展示。" />
+                  </td></tr>
+                  : null}
+              </Fragment>
+            ))}
+          </tbody>
+        </table>}
+    </section>
+  )
+}
+
 export function HomePage(props: PageProps): ReactElement {
   const [preferences] = useState(readPreferences)
   const overview = useLoaded(() => read<Overview>('/v1/overview'), props.revision)
@@ -1436,7 +1688,6 @@ export function HomePage(props: PageProps): ReactElement {
     action.run(() => write('/v1/console/sessions/router/interrupt',
       session?.currentTurn === undefined ? {} : { turn: session.currentTurn }), interruptedWording)
   }
-
   // The state the Router is in, as the control plane reports it.
   const waiting = queue.filter(entry => entry.state === 'queued' || entry.state === 'sending' || entry.state === 'sent').length
   const state = !online
@@ -1453,6 +1704,19 @@ export function HomePage(props: PageProps): ReactElement {
 
   return (
     <>
+      <TodayWork deliveries={deliveries} queue={queue} applications={denialApplications} decideTargetId="decide" />
+      <section className="section" id="decide" aria-labelledby="decide-title">
+        <div className="section-heading">
+          <h2 id="decide-title">需要你决定</h2>
+          <span className="quiet">记录一条决定不会授予任何权限</span>
+        </div>
+        <DenialAuthorizations applications={denialApplications} refresh={props.refresh} />
+        <details className="fold">
+          <summary>守卫拒绝的调用记录（{denialReviews.length} 条）</summary>
+          <DenialReviews reviews={denialReviews} />
+        </details>
+      </section>
+
       <section className="router" aria-labelledby="router-title">
         <div className="router-column">
           <div className="router-heading">
@@ -1506,7 +1770,6 @@ export function HomePage(props: PageProps): ReactElement {
           {routes.length ? <RouterRoutes receipts={routes} id="router-routes" /> : null}
           {handoffs.length ? <RouterHandoffs records={handoffs} id="router-handoffs" /> : null}
           {gates.length ? <ProjectGates records={gates} id="router-gates" /> : null}
-          {queue.length ? <RouterQueue entries={queue} id="router-queue" /> : null}
           <form className="composer" onSubmit={event => { event.preventDefault(); send(false) }}>
             {attachments.length ? <ul className="router-files">
               {attachments.map((file, index) => <li key={index}><Icon name="file" /><span title={file.name}>{file.name}</span>
@@ -1596,29 +1859,14 @@ export function HomePage(props: PageProps): ReactElement {
           <h2 id="summary-title">运行概览</h2>
           <span className="quiet">来自控制面的实时统计</span>
         </div>
-        <div className="metrics">
-          <button className="metric" onClick={() => props.navigate('projects')}>
-            <span className="metric-label">工作进行中</span>
-            <strong className="metric-value">{data?.runningTickets ?? '—'}</strong>
-          </button>
-          <button className="metric" onClick={() => props.navigate('sessions')}>
-            <span className="metric-label">Worker 正在执行</span>
-            <strong className="metric-value">{data?.runningWorkers ?? '—'}</strong>
-          </button>
-          <button className="metric review" onClick={() => props.navigate('projects')}>
-            <span className="metric-label">待 PM 验收</span>
-            <strong className="metric-value">{data?.pendingReviews ?? '—'}</strong>
-          </button>
-          <button className={`metric failed${(data?.schedules.failed ?? 0) === 0 ? ' none' : ''}`}
-            onClick={() => props.navigate('schedules', 'failed')}>
-            <span className="metric-label">定时任务失败</span>
-            <strong className="metric-value">{data?.features?.schedules ? (data.schedules.failed ?? 0) : '—'}</strong>
-          </button>
-        </div>
-        <p className="status-note">
-          {data?.features?.schedules
-            ? `${data.schedules.failed} 个定时任务上次发送失败。点击可查看。`
-            : '当前控制面未启用定时任务。'}
+        <p className="overview-line">
+          {data
+            ? `${data.runningTickets} 条工单进行中 · ${data.runningWorkers} 个 Worker 正在执行 · ${data.pendingReviews} 项等待 PM 验收 · `
+              + (data.features?.schedules ? `${data.schedules.failed} 个定时任务上次发送失败` : '定时任务未启用')
+            : '正在读取控制面的统计…'}
+          {data?.features?.schedules && data.schedules.failed > 0
+            ? <button type="button" className="action" onClick={() => props.navigate('schedules', 'failed')}>查看失败的定时任务</button>
+            : null}
         </p>
       </section>
 
@@ -1650,22 +1898,7 @@ export function HomePage(props: PageProps): ReactElement {
         </div>
       </section>
 
-      <section className="section" aria-labelledby="coordination-title">
-        <div className="section-heading">
-          <h2 id="coordination-title">报告投递</h2>
-          <span className="quiet">来自控制面的持久投递记录</span>
-        </div>
-        <CoordinationDeliveries deliveries={deliveries} />
-      </section>
 
-      <section className="section" aria-labelledby="denials-title">
-        <div className="section-heading">
-          <h2 id="denials-title">权限拒绝审查</h2>
-          <span className="quiet">守卫拒绝的调用与上级审查结果</span>
-        </div>
-        <DenialReviews reviews={denialReviews} />
-        <DenialAuthorizations applications={denialApplications} refresh={props.refresh} />
-      </section>
 
       <section className="section" aria-labelledby="streams-title">
         <div className="section-heading">
@@ -1697,33 +1930,28 @@ export function HomePage(props: PageProps): ReactElement {
  * panel says so instead of pretending that anything was authorized. Any real change goes through the operator's own
  * path in the console.
  */
-function DenialAuthorizations(props: { applications: DenialAuthorization[]; refresh: () => void }): ReactElement {
+export function DenialAuthorizations(props: { applications: DenialAuthorization[]; refresh: () => void }): ReactElement {
   const action = useAction(props.refresh)
   return (
-    <div className="router-queue" aria-label="人工授权申请单">
-      <h3>人工授权申请单</h3>
+    <div className="ledger" aria-label="人工授权申请单">
       <p className="quiet">
         上级就一次权限拒绝审查发起的人工授权申请。记录一条决定不会授予任何权限，也不会重放被拒的调用；真正的 Mandate 或配置变更仍走操作员自己的路径。
       </p>
       {props.applications.length === 0
         ? <p className="empty">还没有人工授权申请单。</p>
-        : <ul className="router-queue-list">
+        : <ul className="ledger-list">
           {props.applications.map(application => (
-            <li key={application.applicationId} className={application.status === 'declined' ? 'failure' : ''}>
-              <span className="router-queue-text">
-                {application.applicantRole} · {application.reasonCode} · {application.toolName}
-              </span>
-              <span className={`chip ${application.status === 'acknowledged' ? 'success' : application.status === 'declined' ? 'failure' : 'muted'}`}>
-                {APPLICATION_STATUS[application.status] ?? application.status}
-              </span>
-              <span className="quiet">
-                {' '}· 审查 {application.reviewId}
-                {' '}· 会话 {application.controlSessionId}
-                {application.ticketId === '' ? '' : ` · 工单 ${application.ticketId}`}
-                {' '}· 窗口内 {application.denialCount} 次
-              </span>
-              {application.status === 'pending'
-                ? <div className="detail-actions">
+            <LedgerRow key={application.applicationId}
+              title={`${application.applicantRole} · ${application.reasonCode} · ${application.toolName}`}
+              line={applicationLine(application.status)}
+              facts={[
+                `审查 ${application.reviewId}`,
+                `会话 ${application.controlSessionId}`,
+                application.ticketId === '' ? null : `工单 ${application.ticketId}`,
+                `窗口内 ${application.denialCount} 次`,
+              ]}
+              actions={application.status === 'pending' ? (
+                <>
                   <button type="button" className="action" disabled={action.state.busy}
                     onClick={() => action.run(async () => {
                       await write('/v1/console/denials/authorizations',
@@ -1740,9 +1968,8 @@ function DenialAuthorizations(props: { applications: DenialAuthorization[]; refr
                     }, '已记录决定：不授权')}>
                     {action.state.busy ? '正在记录…' : '记录：不授权'}
                   </button>
-                </div>
-                : null}
-            </li>
+                </>
+              ) : null} />
           ))}
         </ul>}
       <ActionLine state={action.state} />
@@ -1757,33 +1984,25 @@ function DenialAuthorizations(props: { applications: DenialAuthorization[]; refr
  * The message that was sent to a superior is not shown, and neither are the arguments of the refused call: the console
  * shows the facts of a refusal, never what the model said.
  */
-function DenialReviews(props: { reviews: DenialReview[] }): ReactElement {
+export function DenialReviews(props: { reviews: DenialReview[] }): ReactElement {
   return (
-    <div className="router-queue" aria-label="权限拒绝审查记录">
+    <div className="ledger" aria-label="权限拒绝审查记录">
       <p className="quiet">守卫拒绝的调用、原因码与上级审查结果。被拒调用的参数不出现在这里。</p>
       {props.reviews.length === 0
         ? <p className="empty">还没有权限拒绝记录。</p>
-        : <ul className="router-queue-list">
+        : <ul className="ledger-list">
           {props.reviews.map(review => (
-            <li key={review.noticeId} className={denialTone(review.status) === 'failure' ? 'failure' : ''}>
-              <span className="router-queue-text">
-                {review.role} · {review.reasonCode} · {review.toolName}
-              </span>
-              <span className={`chip ${denialTone(review.status)}`}>
-                {DENIAL_STATUS[review.status] ?? review.status}
-              </span>
-              <span className="quiet">
-                {' '}· 会话 {review.controlSessionId}
-                {review.ticketId === '' ? '' : ` · 工单 ${review.ticketId}`}
-                {review.assignmentId === '' ? '' : ` · 执行 ${review.assignmentId}`}
-              </span>
-              <span className="quiet"> · 窗口内 {review.denialCount} 次</span>
-              {review.targetSessionId === ''
-                ? <span className="quiet"> · 通知操作员</span>
-                : <span className="quiet"> · 目标 {review.targetSessionId}（{review.targetRole}）</span>}
-              {review.reason ? <span className="quiet"> · {review.reason}</span> : null}
-              {review.taskContext === '' ? null : <span className="quiet"> · {review.taskContext}</span>}
-            </li>
+            <LedgerRow key={review.noticeId} title={`${review.role} · ${review.reasonCode} · ${review.toolName}`}
+              line={denialLine(review.status)}
+              facts={[
+                `会话 ${review.controlSessionId}`,
+                review.ticketId === '' ? null : `工单 ${review.ticketId}`,
+                review.assignmentId === '' ? null : `执行 ${review.assignmentId}`,
+                `窗口内 ${review.denialCount} 次`,
+                review.targetSessionId === '' ? '通知操作员' : `目标 ${review.targetSessionId}（${review.targetRole}）`,
+                review.reason || null,
+                review.taskContext || null,
+              ]} />
           ))}
         </ul>}
     </div>
@@ -1849,9 +2068,9 @@ export function ProjectsPage(props: PageProps): ReactElement {
               onClick={() => { setSelected(project.id); setCreating(false); setShowDetail(true) }}>
               <span className="workspace-item-name">
                 <b>{project.title}</b>
-                <span className="quiet">{PROJECT_STATUS[project.status] ?? project.status}</span>
+                <span className="quiet">{project.tickets.length} 个工单</span>
               </span>
-              <span className={`chip ${statusTone(project.status)}`}>{project.tickets.length} 工单</span>
+              <StateMark state={projectLine(project.status).state} word={projectLine(project.status).word} />
             </button>
           ))}
       </section>
@@ -1892,7 +2111,7 @@ export function ProjectsPage(props: PageProps): ReactElement {
 }
 
 /** One Project: its facts, its lifecycle actions, its memory and the conversation with its PM. */
-function ProjectDetail(props: { project: ConsoleProject; revision: number; refresh: () => void }): ReactElement {
+export function ProjectDetail(props: { project: ConsoleProject; revision: number; refresh: () => void }): ReactElement {
   const project = props.project
   const sessions = useLoaded(() => read<{ sessions: SessionView[] }>('/v1/sessions'), props.revision)
   const pm = sessions.data?.sessions.find(session => session.sessionId === project.pmSessionId)
@@ -1921,18 +2140,19 @@ function ProjectDetail(props: { project: ConsoleProject; revision: number; refre
 
   return (
     <>
-      <h2>{project.title}</h2>
-      <p className="quiet">{project.goal}</p>
-      <dl className="detail-list">
-        <div><dt>状态</dt><dd>{PROJECT_STATUS[project.status] ?? project.status}
-          {project.pauseMode ? `（${project.pauseMode === 'hard' ? '已请求停止 Worker' : '现有 Worker 可继续'}）` : ''}</dd></div>
-        <div><dt>PM 会话</dt><dd>{project.pmSessionId}{pm ? ` · ${SESSION_STATUS[pm.status] ?? pm.status}` : ' · 尚未启动'}</dd></div>
-        <div><dt>工作区</dt><dd>{project.workspace}</dd></div>
-        <div><dt>创建时间</dt><dd>{stampOf(project.createdAt)}</dd></div>
-        <div><dt>最近报告</dt><dd>{project.latestReport
-          ? `${project.latestReport.summary}（${stampOf(project.latestReport.at)}）` : '—'}</dd></div>
-      </dl>
-      <p className="quiet">项目 Worker 共用此工作区。并行修改同一文件可能覆盖彼此的改动。</p>
+      <Slip no={project.id.slice(0, 8)} title={project.title}
+        fields={[
+          { label: '目标', value: project.goal },
+          { label: '状态', value: `${PROJECT_STATUS[project.status] ?? project.status}${project.pauseMode
+            ? `（${project.pauseMode === 'hard' ? '已请求停止 Worker' : '现有 Worker 可继续'}）` : ''}` },
+          { label: 'PM 会话', value: `${project.pmSessionId}${pm ? ` · ${SESSION_STATUS[pm.status] ?? pm.status}` : ' · 尚未启动'}` },
+          { label: '工作区', value: project.workspace },
+          { label: '创建时间', value: stampOf(project.createdAt) },
+          { label: '最近报告', value: project.latestReport
+            ? `${project.latestReport.summary}（${stampOf(project.latestReport.at)}）` : '—' },
+        ]}
+        log={[]}
+        note="项目 Worker 共用此工作区。并行修改同一文件可能覆盖彼此的改动。" />
 
       <div className="detail-actions">
         {(pm === undefined || pm.status === 'failed') && project.status !== 'ended' && project.status !== 'archived'
@@ -1966,7 +2186,7 @@ function ProjectDetail(props: { project: ConsoleProject; revision: number; refre
       <h3>工单</h3>
       {project.tickets.length === 0
         ? <p className="empty">暂无工单。可请项目 PM 安排工作。</p>
-        : project.tickets.map(ticket => <TicketRow key={ticket.id} ticket={ticket} />)}
+        : <ul className="ledger-list">{project.tickets.map(ticket => <TicketRow key={ticket.id} ticket={ticket} />)}</ul>}
 
       <h3>项目备忘</h3>
       <div className="form-block">
@@ -2007,32 +2227,25 @@ function ProjectDetail(props: { project: ConsoleProject; revision: number; refre
 }
 
 /** One Ticket of a Project: its state, its Assignment and its review. */
-function TicketRow(props: { ticket: ConsoleTicket }): ReactElement {
+export function TicketRow(props: { ticket: ConsoleTicket }): ReactElement {
   const ticket = props.ticket
   const artifacts = ticket.assignment?.report?.artifacts ?? []
   return (
-    <div className="setting">
-      <span>
-        <b>{ticket.title}</b>
-        <span className="quiet">
-          {ticket.assignment ? `执行状态 ${ASSIGNMENT_STATE[ticket.assignment.state] ?? ticket.assignment.state}` : '尚未派工'}
-          {ticket.assignment?.nodeId ? ` · 节点 ${ticket.assignment.nodeId}${ticket.assignment.backendId ? ` / ${ticket.assignment.backendId}` : ''}` : ''}
-          {ticket.assignment?.report ? ` · 报告 ${REPORT_STATE[ticket.assignment.report.state] ?? ticket.assignment.report.state}` : ''}
-          {ticket.review ? ` · ${REVIEW_STATE[ticket.review.state] ?? ticket.review.state}` : ''}
-          {ticket.stopPending ? ` · 停止待节点确认${ticket.stopPending.nodeId ? `（节点 ${ticket.stopPending.nodeId}${ticket.stopPending.backendId ? ` / ${ticket.stopPending.backendId}` : ''}）` : ''}` : ''}
-        </span>
-        {artifacts.length ? (
-          <ul className="quiet">
-            {artifacts.map(artifact => (
-              <li key={`${artifact.nodeId}:${artifact.relativePath}`}>
-                {artifact.relativePath} · {artifact.sizeBytes} 字节 · sha256 {artifact.sha256.slice(0, 16)}… · 节点 {artifact.nodeId}
-              </li>
-            ))}
-          </ul>
-        ) : null}
-      </span>
-      <span className={`chip ${statusTone(ticket.status)}`}>{TICKET_STATUS[ticket.status] ?? ticket.status}</span>
-    </div>
+    <LedgerRow title={ticket.title} line={ticketLine(ticket.status)}
+      facts={[
+        ticket.assignment ? `执行状态 ${ASSIGNMENT_STATE[ticket.assignment.state] ?? ticket.assignment.state}` : '尚未派工',
+        ticket.assignment?.nodeId
+          ? `节点 ${ticket.assignment.nodeId}${ticket.assignment.backendId ? ` / ${ticket.assignment.backendId}` : ''}`
+          : null,
+        ticket.assignment?.report ? `报告 ${REPORT_STATE[ticket.assignment.report.state] ?? ticket.assignment.report.state}` : null,
+        ticket.review ? REVIEW_STATE[ticket.review.state] ?? ticket.review.state : null,
+        ticket.stopPending
+          ? `停止待节点确认${ticket.stopPending.nodeId
+            ? `（节点 ${ticket.stopPending.nodeId}${ticket.stopPending.backendId ? ` / ${ticket.stopPending.backendId}` : ''}）` : ''}`
+          : null,
+        ...artifacts.map(artifact =>
+          `${artifact.relativePath} · ${artifact.sizeBytes} 字节 · sha256 ${artifact.sha256.slice(0, 16)}… · 节点 ${artifact.nodeId}`),
+      ]} />
   )
 }
 
@@ -2145,12 +2358,7 @@ export function SessionsPage(props: PageProps): ReactElement {
                 <b>{sessionTitle(session)}</b>
                 <span className="quiet">{SESSION_ROLE[session.role] ?? session.role} · {timeOf(session.updatedAt)}</span>
               </span>
-              <span className={`chip ${session.status === 'running' ? '' : 'muted'}`}>
-                {session.revokedAt ? '权限已撤销'
-                  : session.operatorStop?.state === 'requested' ? '停止未确认'
-                    : session.operatorStop?.state === 'confirmed' ? '已停止'
-                    : (SESSION_STATUS[session.status] ?? session.status)}
-              </span>
+              <StateMark state={sessionLine(session).state} word={sessionLine(session).word} />
             </button>
           ))}
       </section>
@@ -2189,7 +2397,7 @@ export function SessionsPage(props: PageProps): ReactElement {
 }
 
 /** One Session: its facts, the actions its role allows, and the messages it really exchanged. */
-function SessionDetail(props: { session: SessionView; title: string; projectTitle: string; projectStatus: string; revision: number
+export function SessionDetail(props: { session: SessionView; title: string; projectTitle: string; projectStatus: string; revision: number
   refresh: () => void; standalone?: ConsoleTicket | undefined; ticket?: ConsoleTicket | undefined
   superiorId?: string }): ReactElement {
   const [preferences] = useState(readPreferences)
@@ -2281,12 +2489,7 @@ function SessionDetail(props: { session: SessionView; title: string; projectTitl
           <h2>{props.title}</h2>
           <p>{name}{session.model ? ` · ${session.model}` : ''}</p>
         </div>
-        <span className={`chip ${session.status === 'running' && !revoked ? 'success' : 'muted'}`}>
-          {revoked ? '权限已撤销'
-            : stopped?.state === 'requested' ? '停止未确认'
-              : stopped?.state === 'confirmed' ? '已停止'
-              : (SESSION_STATUS[session.status] ?? session.status)}
-        </span>
+        <StateMark state={sessionLine(session).state} word={sessionLine(session).word} />
       </header>
       {unavailable !== '' ? <p className="notice failure">{unavailable}</p> : null}
       {stopPending ? (
@@ -2306,21 +2509,23 @@ function SessionDetail(props: { session: SessionView; title: string; projectTitl
       <details className="session-info">
         <summary>会话信息与管理</summary>
         <div className="session-info-body">
-          <dl className="detail-list">
-            <div><dt>会话 ID</dt><dd>{session.sessionId}</dd></div>
-            {props.standalone ? (
-              <div><dt>独立工单</dt><dd>{props.standalone.title}</dd></div>
-            ) : <div><dt>项目</dt><dd>{props.projectTitle}</dd></div>}
-            {props.standalone?.assignment?.report ? (
-              <div><dt>最新回报</dt><dd>{props.standalone.assignment.report.summary}</dd></div>
-            ) : null}
-            {session.assignmentId ? <div><dt>执行记录 ID</dt><dd>{session.assignmentId}</dd></div> : null}
-            <div><dt>工作区</dt><dd>{session.workspace}</dd></div>
-            <div><dt>DSH 会话 ID</dt><dd>{session.backendSessionId ?? '—'}</dd></div>
-            <div><dt>会话令牌版本</dt><dd>{session.tokenVersion ?? 0}</dd></div>
-            <div><dt>最后更新</dt><dd>{stampOf(session.updatedAt)}</dd></div>
-            {revoked ? <div><dt>权限撤销时间</dt><dd>{stampOf(session.revokedAt!)}{session.revokedReason ? ` · ${session.revokedReason}` : ''}</dd></div> : null}
-          </dl>
+          <Slip no={session.sessionId} title={`${name} 会话`}
+            fields={[
+              ...(props.standalone
+                ? [{ label: '独立工单', value: props.standalone.title }]
+                : [{ label: '项目', value: props.projectTitle }]),
+              ...(props.standalone?.assignment?.report
+                ? [{ label: '最新回报', value: props.standalone.assignment.report.summary }] : []),
+              ...(session.assignmentId ? [{ label: '执行记录 ID', value: session.assignmentId }] : []),
+              { label: '工作区', value: session.workspace },
+              { label: 'DSH 会话 ID', value: session.backendSessionId ?? '—' },
+              { label: '会话令牌版本', value: String(session.tokenVersion ?? 0) },
+              { label: '最后更新', value: stampOf(session.updatedAt) },
+              ...(revoked
+                ? [{ label: '权限撤销时间', value: `${stampOf(session.revokedAt!)}${session.revokedReason ? ` · ${session.revokedReason}` : ''}` }]
+                : []),
+            ]}
+            log={[]} />
 
           <div className="detail-actions">
             {session.role === 'worker'
@@ -2427,7 +2632,6 @@ function SessionDetail(props: { session: SessionView; title: string; projectTitl
           </div>
         </details>
       ) : null}
-      {queue.length ? <RouterQueue entries={queue} id="session-router-queue" /> : null}
       <div className="session-thread" ref={thread} role="log" aria-label="对话"
         onScroll={event => {
           const element = event.currentTarget
@@ -2636,13 +2840,11 @@ export function SchedulesPage(props: PageProps): ReactElement {
         {shown.map(plan => (
           <button key={plan.id} className="item" aria-pressed={current?.id === plan.id}
             onClick={() => setSelected(plan.id)}>
-            <span>
+            <span className="workspace-item-name">
               <b>{plan.name}</b>
               <span className="quiet">{plan.projectTitle} · {scheduleRuleLabel(plan)}</span>
             </span>
-            <span className={`chip ${plan.lastState === 'failed' ? 'failure' : plan.enabled ? 'success' : 'muted'}`}>
-              {plan.lastState === 'failed' ? '上次发送失败' : plan.enabled ? '已启用' : '已暂停'}
-            </span>
+            <StateMark state={planLine(plan).state} word={planLine(plan).word} />
           </button>
         ))}
       </section>
@@ -2664,7 +2866,7 @@ export function SchedulesPage(props: PageProps): ReactElement {
 }
 
 /** One plan: its facts, its actions and the history of its runs. */
-function ScheduleDetail(props: {
+export function ScheduleDetail(props: {
   plan: SchedulePlan
   offset: number
   runs: ScheduleRun[]
@@ -2688,18 +2890,21 @@ function ScheduleDetail(props: {
   const path = `/v1/console/schedules/${encodeURIComponent(plan.id)}`
   return (
     <>
-      <h2>{plan.name}</h2>
-      <dl className="detail-list">
-        <div><dt>项目</dt><dd>{plan.projectTitle}（{PROJECT_STATUS[plan.projectStatus] ?? plan.projectStatus}）</dd></div>
-        <div><dt>运行时间</dt><dd>{scheduleRuleLabel(plan)} · <code className="quiet">{plan.rule}</code></dd></div>
-        <div><dt>任务时区</dt><dd>{offsetLabel(props.offset)}（固定偏移，不随夏令时变化）</dd></div>
-        <div><dt>浏览器时区</dt><dd>{browserTimeZone()}（用于显示本地时间）</dd></div>
-        <div><dt>下次运行</dt><dd>{stampOf(plan.nextAt)} · 任务时区 {atOffset(plan.nextAt, props.offset)}</dd></div>
-        <div><dt>状态</dt><dd>{plan.enabled ? '已启用' : '已暂停'}</dd></div>
-        {plan.lastAt ? <div><dt>上次运行</dt><dd>{stampOf(plan.lastAt)} · {RUN_STATE[plan.lastState ?? ''] ?? plan.lastState}</dd></div> : null}
-        {plan.lastError ? <div><dt>失败原因</dt><dd>{plan.lastError}</dd></div> : null}
-        <div><dt>发给 PM 的消息</dt><dd>{plan.message}</dd></div>
-      </dl>
+      <Slip no={plan.id.slice(0, 8)} title={plan.name}
+        fields={[
+          { label: '项目', value: `${plan.projectTitle}（${PROJECT_STATUS[plan.projectStatus] ?? plan.projectStatus}）` },
+          { label: '运行时间', value: `${scheduleRuleLabel(plan)} · ${plan.rule}` },
+          { label: '任务时区', value: `${offsetLabel(props.offset)}（固定偏移，不随夏令时变化）` },
+          { label: '浏览器时区', value: `${browserTimeZone()}（用于显示本地时间）` },
+          { label: '下次运行', value: `${stampOf(plan.nextAt)} · 任务时区 ${atOffset(plan.nextAt, props.offset)}` },
+          { label: '状态', value: plan.enabled ? '已启用' : '已暂停' },
+          ...(plan.lastAt
+            ? [{ label: '上次运行', value: `${stampOf(plan.lastAt)} · ${RUN_STATE[plan.lastState ?? ''] ?? plan.lastState}` }]
+            : []),
+          ...(plan.lastError ? [{ label: '失败原因', value: plan.lastError }] : []),
+          { label: '发给 PM 的消息', value: plan.message },
+        ]}
+        log={[]} />
 
       {props.editing ? (
         <div className="form-block">
@@ -2756,22 +2961,18 @@ function ScheduleDetail(props: {
       {props.error ? <p className="empty">{props.error}</p> : null}
       {!props.error && props.runs.length === 0
         ? <p className="empty">这个任务还没有运行过。</p>
-        : props.runs.map(run => (
-          <div key={run.runId} className="setting">
-            <span>
-              <b>{run.reason === 'manual' ? '手动运行' : '按计划运行'} · {RUN_STATE[run.state] ?? run.state}</b>
-              <span className="quiet">
-                {stampOf(run.finishedAt ?? run.plannedAt)}
-                {run.acknowledged ? ' · 节点已确认' : ' · 未确认'}
-                {run.skipped > 0 ? ` · 跳过 ${run.skipped} 次` : ''}
-                {run.error ? ` · ${run.error}` : ''}
-              </span>
-            </span>
-            <span className={`chip ${run.state === 'delivered' ? 'success' : run.state === 'failed' ? 'failure' : 'muted'}`}>
-              {run.state === 'delivered' ? '已送达' : run.state === 'failed' ? '失败' : run.state === 'interrupted' ? '被中断' : '进行中'}
-            </span>
-          </div>
-        ))}
+        : <ul className="ledger-list">
+          {props.runs.map(run => (
+            <LedgerRow key={run.runId} title={`${run.reason === 'manual' ? '手动运行' : '按计划运行'} · ${RUN_STATE[run.state] ?? run.state}`}
+              line={runLine(run.state)}
+              facts={[
+                stampOf(run.finishedAt ?? run.plannedAt),
+                run.acknowledged ? '节点已确认' : '未确认',
+                run.skipped > 0 ? `跳过 ${run.skipped} 次` : null,
+                run.error || null,
+              ]} />
+          ))}
+        </ul>}
     </>
   )
 }
@@ -2841,59 +3042,54 @@ export function NodesPage(props: PageProps): ReactElement {
       {last === null
         ? (run.data ? <p className="empty">暂无检查记录。</p> : null)
         : <>
-          <dl className="detail-list">
-            <div><dt>上次检查</dt><dd>{stampOf(last.at)}</dd></div>
-            <div><dt>检查结果</dt><dd>{last.nodeOnline ? '已完成' : '节点离线，未进行检查'}</dd></div>
-            <div><dt>已检查会话</dt><dd>{last.checked}</dd></div>
-            <div><dt>发现残留会话</dt><dd>{last.counts.orphans}</dd></div>
-            <div><dt>已停止并归档</dt><dd>{last.counts.cleaned}</dd></div>
-            <div><dt>清理失败</dt><dd>{last.counts.failed}</dd></div>
-            <div><dt>仅记录异常</dt><dd>{last.counts.reported}</dd></div>
-          </dl>
+          <Slip no={stampOf(last.at)} title="上次检查"
+            fields={[
+              { label: '检查结果', value: last.nodeOnline ? '已完成' : '节点离线，未进行检查' },
+              { label: '已检查会话', value: String(last.checked) },
+              { label: '发现残留会话', value: String(last.counts.orphans) },
+              { label: '已停止并归档', value: String(last.counts.cleaned) },
+              { label: '清理失败', value: String(last.counts.failed) },
+              { label: '仅记录异常', value: String(last.counts.reported) },
+            ]}
+            log={[]} />
           {last.nodeOnline && last.findings.length === 0 ? <p className="empty">未发现需要处理的会话。</p> : null}
-          {last.findings.map(finding => <FindingRow key={finding.id} finding={finding} />)}
+          <ul className="ledger-list">{last.findings.map(finding => <FindingRow key={finding.id} finding={finding} />)}</ul>
         </>}
     </section>
   )
 }
 
 /** One finding of a reconciliation run. */
-function FindingRow(props: { finding: ReconcileFinding }): ReactElement {
+export function FindingRow(props: { finding: ReconcileFinding }): ReactElement {
   const finding = props.finding
   const reason = finding.outcome === 'failed' || finding.kind === 'unknown-status' ? finding.reason : undefined
   return (
-    <div className="setting">
-      <span>
-        <b>{FINDING_KIND[finding.kind] ?? finding.kind}</b>
-        <span className="quiet">{finding.sessionId}{reason ? ` · ${reason}` : ''}</span>
-      </span>
-      <span className={`chip ${finding.outcome === 'failed' ? 'failure' : finding.outcome === 'ok' ? 'success' : 'muted'}`}>
-        {finding.outcome === 'ok' ? '已归档' : finding.outcome === 'failed' ? '清理失败' : '仅记录'}
-      </span>
-    </div>
+    <LedgerRow title={FINDING_KIND[finding.kind] ?? finding.kind} line={findingLine(finding.outcome)}
+      facts={[finding.sessionId, reason ?? null]} />
   )
 }
 
 /** One node and its real state. */
-function NodeCard(props: { node: NodeView; onRegisterKey?: () => void }): ReactElement {
+export function NodeCard(props: { node: NodeView; onRegisterKey?: () => void }): ReactElement {
   const node = props.node
   return (
-    <>
-      <dl className="detail-list">
-        <div><dt>节点 ID</dt><dd>{node.nodeId}</dd></div>
-        <div><dt>后端</dt><dd>{node.backend}</dd></div>
-        <div><dt>版本</dt><dd>{node.version}</dd></div>
-        <div><dt>连接状态</dt><dd><span className={`chip ${node.online ? 'success' : 'failure'}`}>{node.online ? '在线' : '离线'}</span></dd></div>
-        <div><dt>最后心跳</dt><dd>{stampOf(node.at)}</dd></div>
-        <div><dt>能力</dt><dd>{node.capabilities?.length ? node.capabilities.join('、') : '—'}</dd></div>
-      </dl>
-      {props.onRegisterKey === undefined
-        ? null
-        : <details className="detail-actions">
-          <summary>高级：旧版 Android 节点</summary>
-          <button type="button" className="action" onClick={props.onRegisterKey}
-            aria-label={`登记 ${node.nodeId} 的 Android 安装确认公钥`}>登记 Android 公钥</button>
-        </details>}
-    </>
+    <div className="ledger">
+      <ul className="ledger-list">
+        <LedgerRow title={node.nodeId} line={nodeLine(node.online)}
+          facts={[
+            `后端 ${node.backend}`,
+            `版本 ${node.version}`,
+            `最后心跳 ${stampOf(node.at)}`,
+            `能力 ${node.capabilities?.length ? node.capabilities.join('、') : '—'}`,
+          ]}
+          actions={props.onRegisterKey === undefined ? null : (
+            <details className="fold">
+              <summary>高级：旧版 Android 节点</summary>
+              <button type="button" className="action" onClick={props.onRegisterKey}
+                aria-label={`登记 ${node.nodeId} 的 Android 安装确认公钥`}>登记 Android 公钥</button>
+            </details>
+          )} />
+      </ul>
+    </div>
   )
 }

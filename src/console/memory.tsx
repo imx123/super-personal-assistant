@@ -4,9 +4,9 @@
  * The page has three sibling domains — the live state, the event history and the long-term memory — and it names each of
  * them as it really is. The header says when the facts were read and whether the event stream is still carrying what
  * follows. The live state is a snapshot the control plane read at a known moment, and the node states in it are the
- * control plane's own words: a machine it has never heard of is unknown, not offline. The event history is what the control
- * plane's own files hold today: the Projects and Tickets of the business store, the durable event history of key facts
- * filed by Ticket and Project, and the console's own short-lived log, which is named as short-lived and never as a
+ * control plane's own words: a machine it has never heard of is unknown, not offline. The event history is what the
+ * control plane's own files hold today: the Projects and Tickets of the business store, the durable event history of key
+ * facts filed by Ticket and Project, and the console's own short-lived log, which is named as short-lived and never as a
  * history that can be read back in full. The long-term memory is the control plane's own queue of proposals and the
  * memories a decision made of them.
  *
@@ -17,18 +17,13 @@
  * Nothing here fills a gap with an example: a number the control plane did not report is not shown at all, and a read
  * that has not answered yet is shown as waiting rather than as empty.
  *
- * The live state is now the control plane's own live snapshot (`P5-1`): the page asks for it when the domain is opened,
- * says the moment it was taken, and shows what the control plane may see right now. A read that failed is said out loud
- * and never leaves an old value looking like the present one. The durable event history is now the control plane's own
- * index of key facts (`P5-2`), read by the exact key of a Ticket or a Project and told apart from the console's own
- * short-lived log. Its pages belong to the range they were read for: a page that answers after the person changed the
- * range is dropped, so one Project's facts never land in another's list. The long-term memory is now the control plane's
- * own service (`P5-3`): the queue of proposals, the memories that are in force, and the decision a person takes about a
- * proposal. The memory manager of `P5-4` fills the same panel: the queue of reviews it was woken for, the candidates that
- * wait for a person, and the daily inspection with its real result and the next time it is due. The wiring place for the
- * rest of Phase 5 is the same panel: the retrieval of `P5-5` fills it without the page changing shape.
+ * Every record here is a waybill. The row says what the record is, the state word and the line beside it say what state
+ * it is in, and the paper slip under the row holds the fields it was created with and the scans it has had since. A
+ * state is never told by colour alone: the line form only repeats the word, so a reader who cannot tell the lines apart
+ * still reads the word. The flag red is the only colour that appears, and it appears on the one state that asks the
+ * person for something.
  */
-import { useEffect, useRef, useState, type ReactElement } from 'react'
+import { Fragment, useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import { decideMemoryCandidate, deleteMemory, disputeMemory, editMemory, messageOf, pinMemory, read, readEventHistory,
   readLiveState, readLongTermMemories, readMemoryCandidates, readMemoryMaintenance, readMemoryReviews, runMemoryMaintenance,
   searchMemories, submitMemoryCandidate,
@@ -37,7 +32,8 @@ import { decideMemoryCandidate, deleteMemory, disputeMemory, editMemory, message
   type MemoryRecordView, type MemoryReviewRunView, type MemorySearchHitView, type MemorySearchPage, type Overview,
   type StreamStatus } from './api.ts'
 import { MemoryKeyForm, type MemoryKeyNode } from './memory-key.tsx'
-import { stampOf, useAction, useLoaded, type PageProps } from './pages.tsx'
+import { Segmented, Slip, StateMark, type WorkState } from './primitives.tsx'
+import { LedgerRow, stampOf, useAction, useLoaded, type PageProps } from './pages.tsx'
 
 /** How many of the newest console events the history panel shows. */
 const EVENT_TAIL = 12
@@ -57,16 +53,6 @@ interface ConsoleEventLine {
 interface ConsoleEventPage {
   events: ConsoleEventLine[]
   gap?: boolean
-}
-
-/** The rows of one window of the console's own log, with the window they belong to. */
-interface EventWindow {
-  /** The sequence the rows start after; an answer of another window is not this one. */
-  after: number
-  /** The rows themselves. */
-  events: ConsoleEventLine[]
-  /** Whether the control plane said there is a hole in front of them. */
-  gap: boolean
 }
 
 /**
@@ -100,6 +86,23 @@ const DOMAINS = [
 
 type DomainKey = (typeof DOMAINS)[number]['key']
 
+/**
+ * A state as the ledger shows it: the line form, and the word that says it.
+ *
+ * The line never carries the state alone, and it never carries more than the word: it says what the record is now, not
+ * what it did once.
+ *
+ * - `live` — a solid line: it is running now, or it is in force and the control plane confirmed it.
+ * - `unconfirmed` — a dashed line: the console cannot confirm it.
+ * - `waiting` — a half line: it waits for something or for someone else.
+ * - `stopped` — a struck line: it ended, and only the record of it is left.
+ * - `flag` — the flag red: it asks the person for something.
+ */
+interface Line {
+  state: WorkState
+  word: string
+}
+
 /** How the console's own event kinds read. */
 const EVENT_KIND: Record<string, string> = {
   message: '会话消息',
@@ -131,6 +134,234 @@ const PROJECT_STATUS: Record<string, string> = {
   archived: '已归档',
 }
 
+/** How a Project's status reads in the live state. */
+const PROJECT_LIVE_STATUS: Record<string, string> = {
+  active: '进行中',
+  paused: '已暂停',
+  ended: '已结束',
+  archived: '已归档',
+}
+
+/** How a Ticket's status reads in the live state. */
+const TICKET_LIVE_STATUS: Record<string, string> = {
+  open: '待开始',
+  running: '进行中',
+  waiting: '等待审阅',
+  blocked: '已阻塞',
+  failed: '失败',
+  completed: '已完成',
+  stopped: '已停止',
+  archived: '已归档',
+}
+
+/** How a Session's role reads in the console. */
+const SESSION_LIVE_ROLE: Record<string, string> = {
+  router: 'Router',
+  pm: 'PM',
+  worker: 'Worker',
+  scout: 'Scout',
+  manager: '记忆管理员',
+}
+
+/**
+ * How a Session's own status reads — the console's own table, the one the Sessions page uses.
+ *
+ * A Session of the live state carries the same status a Session of the Sessions page carries, so both pages say the same
+ * word for the same state.
+ */
+const SESSION_STATUS: Record<string, string> = {
+  starting: '启动中',
+  idle: '空闲',
+  running: '执行中',
+  stopping: '停止中',
+  stopped: '已停止',
+  archived: '已归档',
+  failed: '失败',
+}
+
+/** The time of a fact, as a person reads it on a slip. */
+function timeOf(at: string): string {
+  const moment = new Date(at)
+  if (Number.isNaN(moment.getTime())) return at
+  return moment.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
+/**
+ * The line form of the event stream.
+ *
+ * A stream that is reconnecting may already have missed something, and a stream whose state the console does not know is
+ * not a stream it can vouch for: both read as unconfirmed, never as connected.
+ */
+function streamLine(stream: StreamStatus | undefined): Line {
+  if (stream === 'connected') return { state: 'live', word: '事件流已连接' }
+  if (stream === 'reconnecting') return { state: 'unconfirmed', word: '事件流重连中，数字可能不是最新' }
+  return { state: 'unconfirmed', word: '事件流状态未知' }
+}
+
+/**
+ * The line form of a node's connection.
+ *
+ * A node that is not answering asks for the person, and a node nobody ever heard of is unknown — the console does not
+ * know it is offline, so it does not say so.
+ */
+function nodeLine(connection: LiveStateNode['connection']): Line {
+  if (connection === 'online') return { state: 'live', word: '在线' }
+  if (connection === 'offline') return { state: 'flag', word: '离线' }
+  return { state: 'unconfirmed', word: '状态未知' }
+}
+
+/** The line form of a backend's availability: an unknown backend is never reported as available. */
+function backendLine(availability: LiveStateNode['backends'][number]['availability']): Line {
+  if (availability === 'available') return { state: 'live', word: '可用' }
+  if (availability === 'unavailable') return { state: 'stopped', word: '不可用' }
+  return { state: 'unconfirmed', word: '未知' }
+}
+
+/**
+ * The line form of a Project: a Project that runs is live, a paused one waits, an ended one only keeps its record.
+ */
+function projectLine(status: string): Line {
+  const word = PROJECT_STATUS[status] ?? status
+  if (status === 'active') return { state: 'live', word }
+  if (status === 'paused') return { state: 'waiting', word }
+  if (status === 'ended' || status === 'archived') return { state: 'stopped', word }
+  return { state: 'unconfirmed', word }
+}
+
+/**
+ * The line form of a Ticket.
+ *
+ * A blocked or failed Ticket cannot go on by itself, so it asks for the person; a Ticket that waits for a PM waits; and
+ * a Ticket the console has no word for is unconfirmed rather than guessed at.
+ */
+function ticketLine(status: string, stopped?: boolean): Line {
+  if (stopped === true) return { state: 'stopped', word: '已人工停止' }
+  const word = TICKET_LIVE_STATUS[status] ?? status
+  if (status === 'running') return { state: 'live', word }
+  if (status === 'blocked' || status === 'failed') return { state: 'flag', word }
+  if (status === 'open' || status === 'waiting') return { state: 'waiting', word }
+  if (status === 'completed' || status === 'stopped' || status === 'archived') return { state: 'stopped', word }
+  return { state: 'unconfirmed', word }
+}
+
+/**
+ * The line form of a Session.
+ *
+ * A Session that runs is live, one that is starting, stopping or idle waits, one that failed asks for the person, and one
+ * the console has no word for is unconfirmed.
+ */
+function sessionLine(status: string, stopped?: boolean): Line {
+  if (stopped === true) return { state: 'stopped', word: '已人工停止' }
+  const word = SESSION_STATUS[status] ?? status
+  if (status === 'running') return { state: 'live', word }
+  if (status === 'starting' || status === 'stopping' || status === 'idle') return { state: 'waiting', word }
+  if (status === 'failed') return { state: 'flag', word }
+  if (status === 'stopped' || status === 'archived') return { state: 'stopped', word }
+  return { state: 'unconfirmed', word }
+}
+
+/** The line form of a scheduled plan: an enabled plan is in force, a paused one only keeps its record. */
+function scheduleLine(enabled: boolean): Line {
+  return enabled ? { state: 'live', word: '已启用' } : { state: 'stopped', word: '已暂停' }
+}
+
+/**
+ * The line form of one fact of the durable event history.
+ *
+ * A filed fact is confirmed and kept, so it reads as archived. The kinds that record a refusal, a stop or a failure ask
+ * for the person.
+ */
+function historyLine(kind: string): Line {
+  if (kind === 'error') return { state: 'flag', word: '失败' }
+  if (kind === 'manual_stop') return { state: 'flag', word: '人工停止' }
+  if (kind === 'denial') return { state: 'flag', word: '权限拒绝' }
+  return { state: 'live', word: '已归档' }
+}
+
+/**
+ * The line form of one row of the console's own log.
+ *
+ * A log row is a record that was written and will be trimmed: it is not running, and it is not in force either. An error
+ * and a refusal ask for the person.
+ */
+function logLine(kind: string | undefined): Line {
+  if (kind === 'error') return { state: 'flag', word: '失败' }
+  if (kind === 'guard.denial') return { state: 'flag', word: '权限拒绝' }
+  return { state: 'stopped', word: '已记录' }
+}
+
+/**
+ * The line form of a candidate of the queue.
+ *
+ * A candidate that waits for a decision waits, one that is being reviewed now is live, and one that waits for a person —
+ * or that is held because two facts conflict — asks for the person.
+ */
+function candidateLine(status: string): Line {
+  const word = candidateStatusWording(status)
+  if (status === 'reviewing' || status === 'active') return { state: 'live', word }
+  if (status === 'pending_human_confirm' || status === 'conflict_pending') return { state: 'flag', word }
+  if (status === 'queued' || status === 'expired_candidate' || status === 'needs_reverify') return { state: 'waiting', word }
+  if (status === 'duplicate' || status === 'superseded' || status === 'rejected') return { state: 'stopped', word }
+  return { state: 'unconfirmed', word }
+}
+
+/**
+ * The line form of a memory of the library.
+ *
+ * A memory that is in force is live, a version a newer one replaced only keeps its history, one that waits for a
+ * verification waits, and a memory held because two facts conflict asks for the person.
+ */
+function memoryLine(status: string): Line {
+  const word = memoryStatusWording(status)
+  if (status === 'active') return { state: 'live', word }
+  if (status === 'conflict_pending') return { state: 'flag', word }
+  if (status === 'needs_reverify') return { state: 'waiting', word }
+  if (status === 'superseded') return { state: 'stopped', word }
+  return { state: 'unconfirmed', word }
+}
+
+/**
+ * The line form of one review of the memory manager.
+ *
+ * A job that was prepared but never went out waits, one that is being reviewed now is live, one that is done only keeps
+ * its record, one that failed asks for the person, and one that was interrupted cannot be confirmed at all.
+ */
+function reviewLine(state: string): Line {
+  const word = reviewStateWording(state)
+  if (state === 'dispatched') return { state: 'live', word }
+  if (state === 'prepared') return { state: 'waiting', word }
+  if (state === 'completed') return { state: 'stopped', word }
+  if (state === 'failed') return { state: 'flag', word }
+  return { state: 'unconfirmed', word }
+}
+
+/**
+ * The line form of one run of the daily inspection.
+ *
+ * A run that did not happen says so, and a run whose result nobody knows is unconfirmed — it is never worded as a
+ * success.
+ */
+function maintenanceLine(state: string): Line {
+  const word = maintenanceStateWording(state)
+  if (state === 'succeeded') return { state: 'live', word }
+  if (state === 'failed') return { state: 'flag', word }
+  if (state === 'attempted' || state === 'interrupted') return { state: 'unconfirmed', word }
+  return { state: 'stopped', word }
+}
+
+/**
+ * The line form of one hit of the memory search.
+ *
+ * A hit of the running library is live. A memory that came from outside is not confirmed by the console, a memory that
+ * waits for a fresh verification waits, and one that is held by an unresolved conflict asks for the person.
+ */
+function hitLine(hit: MemorySearchHitView): Line {
+  if (hit.tainted) return { state: 'unconfirmed', word: '未证实（外部来源）' }
+  if (hit.conflictWarning) return { state: 'flag', word: '存在未决冲突' }
+  if (hit.staleWarning) return { state: 'waiting', word: '待核验时效' }
+  return { state: 'live', word: '生效中' }
+}
+
 /** Whether the event stream that carries the control plane's new facts is connected right now. */
 function streamWording(stream: StreamStatus | undefined): string {
   if (stream === 'connected') return '事件流已连接'
@@ -140,15 +371,15 @@ function streamWording(stream: StreamStatus | undefined): string {
 
 /** How the console's own event log says how much of it is left. */
 function retentionText(retention: Overview['retention'], retained: number): string {
-  const age = retention.eventDays > 0 ? ` / ${retention.eventDays} 天` : '（不限天数）'
-  return `控制台日志最多保留 ${retention.eventRows} 行${age}，控制面现在保留 ${retained} 行。`
+  const age = retention.eventDays > 0 ? ` / ` + retention.eventDays + ` 天` : '（不限天数）'
+  return `控制台日志最多保留 ` + retention.eventRows + ` 行` + age + `，控制面现在保留 ` + retained + ` 行。`
 }
 
 /** How the console's own audit trail says how long it keeps. */
 function auditText(retention: Overview['retention'] | undefined): string {
   if (retention === undefined) return '操作审计（控制面首页的「近期动向」）的保留规则未知。'
-  const keep = retention.auditDays > 0 ? `保留 ${retention.auditDays} 天` : '永久保留，不按天数裁剪'
-  return `操作审计（控制面首页的「近期动向」）${keep}。`
+  const keep = retention.auditDays > 0 ? `保留 ` + retention.auditDays + ` 天` : '永久保留，不按天数裁剪'
+  return `操作审计（控制面首页的「近期动向」）` + keep + `。`
 }
 
 /**
@@ -163,9 +394,12 @@ export function MemoryHead(props: {
   refresh: () => void
 }): ReactElement {
   const at = props.overview === undefined ? '—' : stampOf(props.overview.at)
+  const line = streamLine(props.stream)
   return (
     <div className="memory-head">
-      <span className="quiet memory-status">{`读取时间 ${at} · ${streamWording(props.stream)}`}</span>
+      <span className="quiet memory-status">{`读取时间 ` + at + ` · `}
+        <StateMark state={line.state} word={line.word} />
+      </span>
       <button type="button" className="action" onClick={props.refresh}>刷新</button>
     </div>
   )
@@ -180,16 +414,12 @@ export function MemoryHead(props: {
 export function MemoryPage(props: PageProps): ReactElement {
   const [domain, setDomain] = useState<DomainKey>('live')
   return (
-    <div className="panel padded">
+    <div className="memory-page">
       <MemoryHead overview={props.overview} stream={props.stream} refresh={props.refresh} />
-      <div className="memory-tabs" role="group" aria-label="记忆的三个域">
-        {DOMAINS.map(item => (
-          <button key={item.key} type="button" aria-pressed={domain === item.key}
-            aria-controls={domain === item.key ? `memory-domain-${item.key}` : undefined}
-            onClick={() => setDomain(item.key)}>
-            {item.label}
-          </button>
-        ))}
+      <div className="toolbar">
+        <Segmented label="记忆的三个域" value={domain}
+          options={DOMAINS.map(item => ({ value: item.key, label: item.label }))}
+          onChange={next => setDomain(next as DomainKey)} />
       </div>
       {domain === 'live'
         ? <LiveStateLoader revision={props.revision} stream={props.stream} navigate={props.navigate} />
@@ -218,60 +448,10 @@ function LiveStateLoader(props: {
   return <LiveStatePanel snapshot={live.data} error={live.error} stream={props.stream} navigate={props.navigate} />
 }
 
-/** How a node's connection reads in the console. */
-function connectionWording(connection: LiveStateNode['connection']): string {
-  if (connection === 'online') return '在线'
-  if (connection === 'offline') return '离线'
-  return '状态未知'
-}
-
-/** The chip a node's connection is shown as. */
-function connectionChip(connection: LiveStateNode['connection']): string {
-  if (connection === 'online') return 'success'
-  if (connection === 'offline') return 'failure'
-  return 'muted'
-}
-
-/** How a backend's availability reads in the console. */
-function availabilityWording(availability: LiveStateNode['backends'][number]['availability']): string {
-  if (availability === 'available') return '可用'
-  if (availability === 'unavailable') return '不可用'
-  return '未知'
-}
-
-/** How a Project's status reads in the console. */
-const PROJECT_LIVE_STATUS: Record<string, string> = {
-  active: '进行中',
-  paused: '已暂停',
-  ended: '已结束',
-  archived: '已归档',
-}
-
-/** How a Ticket's status reads in the console. */
-const TICKET_LIVE_STATUS: Record<string, string> = {
-  open: '待开始',
-  running: '进行中',
-  waiting: '等待审阅',
-  blocked: '已阻塞',
-  failed: '失败',
-  completed: '已完成',
-  stopped: '已停止',
-  archived: '已归档',
-}
-
-/** How a Session's role reads in the console. */
-const SESSION_LIVE_ROLE: Record<string, string> = {
-  router: 'Router',
-  pm: 'PM',
-  worker: 'Worker',
-  scout: 'Scout',
-  manager: '记忆管理员',
-}
-
 /**
  * The live state: the control plane's own snapshot, read at a known moment.
  *
- * A node that never registered is not an offline node: the panel says the state is unknown rather than showing a red chip
+ * A node that never registered is not an offline node: the panel says the state is unknown rather than showing a red line
  * for a machine it has never heard of. A read that failed never leaves an old value looking live: the failure is said
  * out loud, and whatever is on the screen below it is marked as the last read rather than as now.
  */
@@ -294,7 +474,7 @@ export function LiveStatePanel(props: {
       </p>
       {failed
         ? <p className="notice warning">
-          {`读取实时状态失败：${props.error}。下面的数据是上一次读到的，不是现在的状态；用上方的「刷新」重试。`}
+          {`读取实时状态失败：` + props.error + `。下面的数据是上一次读到的，不是现在的状态；用上方的「刷新」重试。`}
         </p>
         : null}
       {!failed && props.stream === 'reconnecting'
@@ -313,21 +493,40 @@ export function LiveStatePanel(props: {
           <h3>执行节点</h3>
           {snapshot.nodes.rows.length === 0
             ? <p className="empty">控制面还没有登记任何节点，节点状态未知。</p>
-            : snapshot.nodes.rows.map(node => (
-              <dl className="detail-list" key={node.nodeId}>
-                <div><dt>节点</dt><dd>{node.nodeId}{node.displayName === undefined ? '' : ` · ${node.displayName}`}</dd></div>
-                <div><dt>连接状态</dt><dd>
-                  <span className={`chip ${connectionChip(node.connection)}`}>{connectionWording(node.connection)}</span>
-                </dd></div>
-                <div><dt>后端</dt><dd>
-                  {node.backends.length === 0
-                    ? '—'
-                    : node.backends.map(backend =>
-                      `${backend.backendId}（${availabilityWording(backend.availability)}）`).join('、')}
-                </dd></div>
-                <div><dt>最后心跳</dt><dd>{node.lastSeenAt === undefined ? '—' : stampOf(node.lastSeenAt)}</dd></div>
-              </dl>
-            ))}
+            : <div className="ledger" aria-label="执行节点">
+              <ul className="ledger-list">
+                {snapshot.nodes.rows.map(node => (
+                  <Fragment key={node.nodeId}>
+                    <LedgerRow
+                      title={node.displayName === undefined ? node.nodeId : node.displayName + ' · ' + node.nodeId}
+                      line={nodeLine(node.connection)}
+                      facts={[
+                        node.backends.length === 0
+                          ? '后端 —'
+                          : '后端 ' + node.backends.map(backend =>
+                            backend.backendId + '（' + availabilityWording(backend.availability) + '）').join('、'),
+                        node.lastSeenAt === undefined ? '最后心跳 —' : '最后心跳 ' + stampOf(node.lastSeenAt),
+                        node.isPrimary ? '主节点' : null,
+                      ]} />
+                    <LedgerSlip slip={
+                      <Slip no={node.nodeId} title={node.displayName === undefined ? '节点 ' + node.nodeId : node.displayName}
+                        fields={[
+                          { label: '节点 ID', value: node.nodeId },
+                          { label: '连接状态', value: connectionWording(node.connection) },
+                          { label: '后端', value: node.backends.length === 0
+                            ? '—'
+                            : node.backends.map(backend =>
+                              backend.backendId + '（' + availabilityWording(backend.availability) + '）').join('、') },
+                          { label: '最后心跳', value: node.lastSeenAt === undefined ? '—' : stampOf(node.lastSeenAt) },
+                          { label: '主节点', value: node.isPrimary ? '是' : '否' },
+                        ]}
+                        log={node.lastSeenAt === undefined ? [] : [{ at: timeOf(node.lastSeenAt), text: '最后一次心跳' }]}
+                        note="节点的能力由节点自己上报；控制面只按它报上来的读。" />
+                    } />
+                  </Fragment>
+                ))}
+              </ul>
+            </div>}
 
           <h3>正在发生的事</h3>
           <dl className="detail-list">
@@ -342,59 +541,102 @@ export function LiveStatePanel(props: {
           <LiveList
             list={snapshot.projects}
             empty="没有项目。"
-            render={project => (
-              <>
-                <b>{project.title}</b>
-                <span className="quiet">
-                  {`${PROJECT_LIVE_STATUS[project.status] ?? project.status} · ${project.projectId}`}
-                </span>
-              </>
-            )}
-            link={project => ({ label: '打开', onClick: () => props.navigate('projects', project.projectId) })} />
+            title={project => project.title}
+            line={project => projectLine(project.status)}
+            facts={project => [
+              project.projectId,
+              project.pmSessionId === '' ? null : 'PM 会话 ' + project.pmSessionId,
+              '更新于 ' + stampOf(project.updatedAt),
+            ]}
+            link={project => ({ label: '打开', onClick: () => props.navigate('projects', project.projectId) })}
+            slip={project => (
+              <Slip no={project.projectId} title={project.title}
+                fields={[
+                  { label: '项目 ID', value: project.projectId },
+                  { label: '状态', value: PROJECT_LIVE_STATUS[project.status] ?? project.status },
+                  { label: 'PM 会话', value: project.pmSessionId === '' ? '尚未启动' : project.pmSessionId },
+                  { label: '更新时间', value: stampOf(project.updatedAt) },
+                ]}
+                log={[{ at: timeOf(project.updatedAt), text: '项目最后一次更新' }]}
+                note="实时状态是此刻的快照，不是记录：这张面单随时会变。" />
+            )} />
 
           <h3>工单</h3>
           <LiveList
             list={snapshot.tickets}
             empty="没有工单。"
-            render={ticket => (
-              <>
-                <b>{ticket.title}</b>
-                <span className="quiet">
-                  {`${TICKET_LIVE_STATUS[ticket.status] ?? ticket.status}${ticket.stopped === true ? ' · 已人工停止' : ''}`}
-                </span>
-              </>
-            )}
+            title={ticket => ticket.title}
+            line={ticket => ticketLine(ticket.status, ticket.stopped)}
+            facts={ticket => [
+              ticket.ticketId,
+              ticket.projectId === undefined ? null : '项目 ' + ticket.projectId,
+              ticket.assignmentId === undefined ? null : '执行 ' + ticket.assignmentId,
+            ]}
             link={ticket => {
               const projectId = ticket.projectId
               if (projectId === undefined) return undefined
               return { label: '打开', onClick: () => props.navigate('projects', projectId) }
-            }} />
+            }}
+            slip={ticket => (
+              <Slip no={ticket.ticketId} title={ticket.title}
+                fields={[
+                  { label: '工单 ID', value: ticket.ticketId },
+                  { label: '状态', value: TICKET_LIVE_STATUS[ticket.status] ?? ticket.status },
+                  { label: '项目', value: ticket.projectId ?? '—' },
+                  { label: '执行', value: ticket.assignmentId ?? '—' },
+                  { label: '更新时间', value: stampOf(ticket.updatedAt) },
+                ]}
+                log={[{ at: timeOf(ticket.updatedAt), text: '工单最后一次更新' }]}
+                note="实时状态是此刻的快照，不是记录：这张面单随时会变。" />
+            )} />
 
           <h3>会话</h3>
           <LiveList
             list={snapshot.sessions}
             empty="没有会话。"
-            render={session => (
-              <>
-                <b>{SESSION_LIVE_ROLE[session.role] ?? session.role}</b>
-                <span className="quiet">
-                  {`${session.status}${session.stopped === true ? ' · 已人工停止' : ''} · ${session.sessionId}`}
-                </span>
-              </>
-            )}
-            link={session => ({ label: '打开', onClick: () => props.navigate('sessions', session.sessionId) })} />
+            title={session => (SESSION_LIVE_ROLE[session.role] ?? session.role) + ' ' + session.sessionId}
+            line={session => sessionLine(session.status, session.stopped)}
+            facts={session => [
+              session.projectId === '' ? null : '项目 ' + session.projectId,
+              session.ticketId === undefined ? null : '工单 ' + session.ticketId,
+              session.nodeId === '' ? null : '节点 ' + session.nodeId,
+              '更新于 ' + stampOf(session.updatedAt),
+            ]}
+            link={session => ({ label: '打开', onClick: () => props.navigate('sessions', session.sessionId) })}
+            slip={session => (
+              <Slip no={session.sessionId} title={(SESSION_LIVE_ROLE[session.role] ?? session.role) + ' ' + session.sessionId}
+                fields={[
+                  { label: '会话 ID', value: session.sessionId },
+                  { label: '角色', value: SESSION_LIVE_ROLE[session.role] ?? session.role },
+                  { label: '状态', value: SESSION_STATUS[session.status] ?? session.status },
+                  { label: '节点', value: session.nodeId },
+                  { label: '更新时间', value: stampOf(session.updatedAt) },
+                ]}
+                log={[{ at: timeOf(session.updatedAt), text: '会话最后一次更新' }]}
+                note="实时状态是此刻的快照，不是记录：这张面单随时会变。" />
+            )} />
 
           <h3>定时计划</h3>
           <LiveList
             list={snapshot.schedules}
             empty="没有定时计划。"
-            render={plan => (
-              <>
-                <b>{plan.name}</b>
-                <span className="quiet">
-                  {`${plan.enabled ? '已启用' : '已暂停'} · ${plan.rule} · ${stampOf(plan.nextAt)}`}
-                </span>
-              </>
+            title={plan => plan.name}
+            line={plan => scheduleLine(plan.enabled)}
+            facts={plan => [
+              plan.rule,
+              '下次 ' + stampOf(plan.nextAt),
+              plan.lastState === undefined ? null : '上次 ' + plan.lastState,
+            ]}
+            slip={plan => (
+              <Slip no={plan.planId} title={plan.name}
+                fields={[
+                  { label: '计划 ID', value: plan.planId },
+                  { label: '规则', value: plan.rule },
+                  { label: '状态', value: plan.enabled ? '已启用' : '已暂停' },
+                  { label: '下次', value: stampOf(plan.nextAt) },
+                ]}
+                log={[{ at: timeOf(plan.nextAt), text: '下一次发送' }]}
+                note="实时状态是此刻的快照，不是记录：这张面单随时会变。" />
             )} />
 
           <div className="detail-actions">
@@ -407,6 +649,37 @@ export function LiveStatePanel(props: {
   )
 }
 
+/** How a node's connection reads in the console. */
+function connectionWording(connection: LiveStateNode['connection']): string {
+  if (connection === 'online') return '在线'
+  if (connection === 'offline') return '离线'
+  return '状态未知'
+}
+
+/** How a backend's availability reads in the console. */
+function availabilityWording(availability: LiveStateNode['backends'][number]['availability']): string {
+  if (availability === 'available') return '可用'
+  if (availability === 'unavailable') return '不可用'
+  return '未知'
+}
+
+/**
+ * The paper slip of one record, under its own row.
+ *
+ * The slip is the record itself: the fields it was created with, and the scans it has had since. It stays closed until a
+ * person asks for it, so a list of records stays a list.
+ */
+function LedgerSlip(props: { slip: ReactNode; label?: string }): ReactElement {
+  return (
+    <li className="ledger-slip">
+      <details className="fold">
+        <summary>{props.label ?? '展开面单'}</summary>
+        {props.slip}
+      </details>
+    </li>
+  )
+}
+
 /**
  * One bounded list of the live state.
  *
@@ -416,30 +689,38 @@ export function LiveStatePanel(props: {
 function LiveList<T>(props: {
   list: LiveStateList<T>
   empty: string
-  render: (row: T) => ReactElement
+  /** What the record is, as the row's title. */
+  title: (row: T) => string
+  /** The state of the record, as the line and the word beside it. */
+  line: (row: T) => Line
+  /** The facts beside it. */
+  facts: (row: T) => readonly (string | null | undefined)[]
   /** The way into the row, when the row leads somewhere. */
   link?: (row: T) => { label: string; onClick: () => void } | undefined
+  /** The paper slip of the row, when the record has one of its own. */
+  slip?: (row: T) => ReactNode
 }): ReactElement {
   if (props.list.rows.length === 0) return <p className="empty">{props.empty}</p>
   return (
     <>
-      <div className="memory-rows">
-        {props.list.rows.map((row, index) => {
-          const link = props.link?.(row)
-          return (
-            <div className="setting" key={index}>
-              <span>{props.render(row)}</span>
-              {link === undefined
-                ? null
-                : <span className="memory-action">
-                  <button type="button" className="action" onClick={link.onClick}>{link.label}</button>
-                </span>}
-            </div>
-          )
-        })}
+      <div className="ledger">
+        <ul className="ledger-list">
+          {props.list.rows.map((row, index) => {
+            const link = props.link?.(row)
+            return (
+              <Fragment key={index}>
+                <LedgerRow title={props.title(row)} line={props.line(row)} facts={props.facts(row)}
+                  actions={link === undefined ? undefined : (
+                    <button type="button" className="action" onClick={link.onClick}>{link.label}</button>
+                  )} />
+                {props.slip === undefined ? null : <LedgerSlip slip={props.slip(row)} />}
+              </Fragment>
+            )
+          })}
+        </ul>
       </div>
       {props.list.omitted > 0
-        ? <p className="quiet">{`另有 ${props.list.omitted} 条没有显示（共 ${props.list.total} 条）。`}</p>
+        ? <p className="quiet">{`另有 ` + props.list.omitted + ` 条没有显示（共 ` + props.list.total + ` 条）。`}</p>
         : null}
     </>
   )
@@ -467,7 +748,7 @@ function HistoryLoader(props: {
   const events = useLoaded<ConsoleEventPage>(
     () => (after === undefined
       ? Promise.resolve({ events: [] })
-      : read<ConsoleEventPage>(`/v1/events?after=${after}`)),
+      : read<ConsoleEventPage>(`/v1/events?after=` + after)),
     props.revision, String(after))
   const projectFacts: ListFacts<ConsoleProject> = projects.error !== ''
     ? { state: 'error', error: projects.error }
@@ -544,21 +825,33 @@ export function EventHistoryPanel(props: {
             ? <p className="empty">正在读取项目……</p>
             : projects.length === 0
               ? <p className="empty">还没有项目。</p>
-              : <div className="memory-rows">
+              : <ul className="ledger-list">
                 {projects.map(project => (
-                  <div className="setting" key={project.id}>
-                    <span>
-                      <b>{project.title}</b>
-                      <span className="quiet">
-                        {`${PROJECT_STATUS[project.status] ?? project.status} · ${project.tickets.length} 个工单 · ${stampOf(project.updatedAt)}`}
-                      </span>
-                    </span>
-                    <span className="memory-action">
-                      <button type="button" className="action" onClick={() => props.onOpenProject(project.id)}>打开</button>
-                    </span>
-                  </div>
+                  <Fragment key={project.id}>
+                    <LedgerRow title={project.title} line={projectLine(project.status)}
+                      facts={[
+                        project.tickets.length + ' 个工单',
+                        '更新于 ' + stampOf(project.updatedAt),
+                        project.pmSessionId === '' ? null : 'PM 会话 ' + project.pmSessionId,
+                      ]}
+                      actions={
+                        <button type="button" className="action" onClick={() => props.onOpenProject(project.id)}>打开</button>
+                      } />
+                    <LedgerSlip slip={
+                      <Slip no={project.id} title={project.title}
+                        fields={[
+                          { label: '项目 ID', value: project.id },
+                          { label: '状态', value: PROJECT_STATUS[project.status] ?? project.status },
+                          { label: '工单', value: project.tickets.length + ' 个' },
+                          { label: 'PM 会话', value: project.pmSessionId === '' ? '尚未启动' : project.pmSessionId },
+                          { label: '更新时间', value: stampOf(project.updatedAt) },
+                        ]}
+                        log={[{ at: timeOf(project.updatedAt), text: '项目档案最后一次更新' }]}
+                        note="项目档案本身不是记忆：它记录的是项目现在是什么样，不是控制面学到的事实。" />
+                    } />
+                  </Fragment>
                 ))}
-              </div>}
+              </ul>}
       </div>
 
       <div className="memory-block">
@@ -593,19 +886,31 @@ export function EventHistoryPanel(props: {
               ? <p className="empty">还没有读到控制面的事件序号，暂时读不到这段日志。</p>
               : rows.length === 0
                 ? <p className="empty">控制台事件日志暂时没有可读的记录。</p>
-                : <div className="memory-rows">
+                : <ul className="ledger-list">
                   {rows.map(event => (
-                    <div className="setting" key={event.seq}>
-                      <span>
-                        <b>{EVENT_KIND[event.kind ?? ''] ?? event.kind ?? event.type}</b>
-                        <span className="quiet">
-                          {`序号 ${event.seq} · ${event.sessionId || '控制面'} · ${event.nodeId}`}
-                        </span>
-                      </span>
-                      <span className="quiet">{stampOf(event.at)}</span>
-                    </div>
+                    <Fragment key={event.seq}>
+                      <LedgerRow
+                        title={(EVENT_KIND[event.kind ?? ''] ?? event.kind ?? event.type) + ' · ' + (event.sessionId || '控制面')}
+                        line={logLine(event.kind)}
+                        facts={[
+                          '序号 ' + event.seq,
+                          event.nodeId,
+                          stampOf(event.at),
+                        ]} />
+                      <LedgerSlip slip={
+                        <Slip no={'序号 ' + event.seq} title={EVENT_KIND[event.kind ?? ''] ?? event.kind ?? event.type}
+                          fields={[
+                            { label: '序号', value: String(event.seq) },
+                            { label: '会话', value: event.sessionId || '控制面' },
+                            { label: '节点', value: event.nodeId },
+                            { label: '时间', value: stampOf(event.at) },
+                          ]}
+                          log={[{ at: timeOf(event.at), text: '控制台写下这一行' }]}
+                          note="短期日志只按它自己的保留规则留着：它不是持久历史，读不到的那一段补不回来。" />
+                      } />
+                    </Fragment>
                   ))}
-                </div>}
+                </ul>}
         <p className="quiet">
           {auditText(retention)}它记录的是操作事实，不是完整历史。
         </p>
@@ -840,29 +1145,43 @@ export function PersistentHistoryView(props: {
           disabled={props.projectId === '' && props.ticketId === ''}>清除筛选</button>
       </div>
       {props.state === 'error'
-        ? <p className="empty">{`读取持久事件历史失败：${props.error}`}</p>
+        ? <p className="empty">{`读取持久事件历史失败：` + props.error}</p>
         : props.state === 'pending'
           ? <p className="empty">正在读取持久事件历史……</p>
           : props.rows.length === 0
             ? <p className="empty">这个范围里还没有记录到事实。</p>
-            : <div className="memory-rows">
+            : <ul className="ledger-list">
               {props.rows.map(row => (
-                <div className="setting" key={row.eventId}>
-                  <span>
-                    <b>{HISTORY_KIND[row.kind] ?? row.kind}</b>
-                    <span className="quiet">{row.summary}</span>
-                    <span className="quiet">{`${historyScope(row)} · ${stampOf(row.at)}`}</span>
-                  </span>
-                  <span className="quiet">{`来源 ${row.sourceTable}`}</span>
-                </div>
+                <Fragment key={row.eventId}>
+                  <LedgerRow title={(HISTORY_KIND[row.kind] ?? row.kind) + ' · ' + historyScope(row)}
+                    line={historyLine(row.kind)}
+                    facts={[
+                      row.summary,
+                      stampOf(row.at),
+                      '来源 ' + row.sourceTable,
+                    ]} />
+                  <LedgerSlip slip={
+                    <Slip no={row.eventId} title={HISTORY_KIND[row.kind] ?? row.kind}
+                      fields={[
+                        { label: '事实 ID', value: row.eventId },
+                        { label: '种类', value: HISTORY_KIND[row.kind] ?? row.kind },
+                        { label: '范围', value: historyScope(row) },
+                        { label: '摘要', value: row.summary },
+                        { label: '出处', value: '来源 ' + row.sourceTable },
+                        { label: '时间', value: stampOf(row.at) },
+                      ]}
+                      log={[{ at: timeOf(row.at), text: row.summary }]}
+                      note="这条事实只有一句脱敏的摘要和它的出处：报告原文、差异、提示词与路径都不在这张面单上。" />
+                  } />
+                </Fragment>
               ))}
-            </div>}
+            </ul>}
       {props.state === 'ready' && props.rows.length > 0
-        ? <p className="quiet">{`这个范围里共 ${props.total} 条事实，显示了 ${props.rows.length} 条。`}</p>
+        ? <p className="quiet">{`这个范围里共 ` + props.total + ` 条事实，显示了 ` + props.rows.length + ` 条。`}</p>
         : null}
       {props.moreError === ''
         ? null
-        : <p className="notice warning">{`加载更多失败：${props.moreError}。上面的记录仍在，可以再试一次。`}</p>}
+        : <p className="notice warning">{`加载更多失败：` + props.moreError + `。上面的记录仍在，可以再试一次。`}</p>}
       {props.hasMore
         ? <div className="detail-actions">
           <button type="button" className="action" onClick={props.onLoadMore} disabled={props.busy}>
@@ -877,17 +1196,17 @@ export function PersistentHistoryView(props: {
 
 /** The scope of one row of the durable history, as the console names it. */
 function historyScope(row: EventHistoryEntry): string {
-  if (row.ticketId !== '') return `工单 ${row.ticketId}`
-  if (row.assignmentId !== '') return `派工 ${row.assignmentId}`
-  if (row.projectId !== '') return `项目 ${row.projectId}`
-  if (row.controlSessionId !== '') return `会话 ${row.controlSessionId}`
+  if (row.ticketId !== '') return '工单 ' + row.ticketId
+  if (row.assignmentId !== '') return '派工 ' + row.assignmentId
+  if (row.projectId !== '') return '项目 ' + row.projectId
+  if (row.controlSessionId !== '') return '会话 ' + row.controlSessionId
   return row.scopeKey
 }
 
 /** How much of the durable history the control plane holds, in the console's own words. */
 function historyCoverageText(coverage: EventHistoryCoverage): string {
-  const since = coverage.since === undefined ? '索引里还没有事实。' : `最早一条是 ${stampOf(coverage.since)}。`
-  return `${since}${coverage.retention}索引开始之前的事实没有记录，也补不回来。`
+  const since = coverage.since === undefined ? '索引里还没有事实。' : '最早一条是 ' + stampOf(coverage.since) + '。'
+  return since + coverage.retention + '索引开始之前的事实没有记录，也补不回来。'
 }
 
 /**
@@ -1060,7 +1379,7 @@ export function LongTermMemoryPanel(props: {
     ...(projects.data?.projects ?? []).map(project =>
       ({ value: `project|project:${project.id}`, label: `项目：${project.title}` })),
     ...(live.data?.nodes.rows ?? []).map(node =>
-      ({ value: `node_env|node:${node.nodeId}`, label: `机器：${node.displayName ?? node.nodeId}` })),
+      ({ value: `node_env|node:${node.nodeId}`, label: `机器：${(node.displayName ?? node.nodeId)}` })),
   ]
 
   // The nodes a confirmation key may be registered for: the ones the control plane really holds, and nothing else. The
@@ -1069,11 +1388,11 @@ export function LongTermMemoryPanel(props: {
   const keyNodes: MemoryKeyNode[] = liveNodes.length > 0
     ? liveNodes.filter(node => node.backends.some(backend => backend.kind === 'android')).map(node => ({
       value: node.nodeId,
-      label: node.displayName === undefined ? node.nodeId : `${node.displayName}（${node.nodeId}）`,
+      label: node.displayName === undefined ? node.nodeId : node.displayName + '（' + node.nodeId + '）',
     }))
     : (props.overview?.nodes ?? []).filter(node => node.backend === 'android').map(node => ({
       value: node.nodeId,
-      label: node.backend === '' ? node.nodeId : `${node.nodeId}（${node.backend}）`,
+      label: node.backend === '' ? node.nodeId : node.nodeId + '（' + node.backend + '）',
     }))
 
   return (
@@ -1260,7 +1579,7 @@ export function LongTermMemoryView(props: {
       </p>
 
       {props.actionError !== ''
-        ? <p className="notice warning">{`操作失败：${props.actionError}`}</p>
+        ? <p className="notice warning">{`操作失败：` + props.actionError}</p>
         : null}
       {props.message !== ''
         ? <p className="notice success">{props.message}</p>
@@ -1301,54 +1620,62 @@ export function LongTermMemoryView(props: {
           </div>
         </div>
         {props.searchState === 'error'
-          ? <p className="empty">{`检索失败：${props.searchError}`}</p>
+          ? <p className="empty">{`检索失败：` + props.searchError}</p>
           : props.searchState === 'pending'
             ? <p className="empty">正在检索长期记忆……</p>
             : props.searchState === 'ready' && props.search !== undefined && props.search.hits.length === 0
               ? <p className="empty">没有匹配的记忆。检索只看生效中的记忆，作用域之外的不在候选集里。</p>
               : null}
         {props.search !== undefined && props.search.hits.length > 0
-          ? <div className="memory-rows">
+          ? <ul className="ledger-list">
             {props.search.hits.map(hit => (
-              <div className="setting" key={hit.memoryId}>
-                <span>
-                  <b>{hit.content}</b>
-                  <span className="quiet">
-                    {`${scopeWording(hit.scopeType, hit.scopeId)} · ${trustWording(hit.sourceTrust)} · 得分 ${hit.score.toFixed(3)}`}
-                  </span>
-                  <span className="quiet">
-                    {`${hit.memoryId} · 最后核验 ${stampOf(hit.lastVerifiedAt)}`}
-                  </span>
-                  <span className="quiet">{hit.reasons.join('；')}</span>
-                  {hit.sourceRefs.length === 0
-                    ? <span className="quiet">没有来源引用。</span>
-                    : <span className="quiet">
-                      {`来源：${hit.sourceRefs.map(ref =>
-                        `${ref.kind}:${ref.id}${ref.verified ? '' : '（未核验）'}`).join('、')}`}
-                    </span>}
-                  {hit.staleWarning ? <span className="quiet">待核验时效。</span> : null}
-                  {hit.conflictWarning ? <span className="quiet">存在未决冲突，已降权。</span> : null}
-                </span>
-                <span className="memory-action">
-                  <button type="button" className="action" onClick={() => props.onDispute(hit)}
-                    aria-label={`把记忆 ${hit.memoryId} 标为误导`}
-                    disabled={props.busy}>标为误导</button>
-                </span>
-              </div>
+              <Fragment key={hit.memoryId}>
+                <LedgerRow title={hit.content} line={hitLine(hit)}
+                  facts={[
+                    scopeWording(hit.scopeType, hit.scopeId) + ' · ' + trustWording(hit.sourceTrust)
+                      + ' · 得分 ' + hit.score.toFixed(3),
+                    hit.memoryId + ' · 最后核验 ' + stampOf(hit.lastVerifiedAt),
+                    hit.reasons.join('；'),
+                    hit.sourceRefs.length === 0
+                      ? '没有来源引用。'
+                      : '来源：' + hit.sourceRefs.map(ref =>
+                        ref.kind + ':' + ref.id + (ref.verified ? '' : '（未核验）')).join('、'),
+                    hit.staleWarning ? '待核验时效。' : null,
+                    hit.conflictWarning ? '存在未决冲突，已降权。' : null,
+                    hit.tainted ? '未证实：外部来源（不可信）。' : null,
+                  ]}
+                  actions={
+                    <button type="button" className="action" onClick={() => props.onDispute(hit)}
+                      aria-label={'把记忆 ' + hit.memoryId + ' 标为误导'}
+                      disabled={props.busy}>标为误导</button>
+                  } />
+                <LedgerSlip slip={
+                  <Slip no={hit.memoryId} title={hit.content}
+                    fields={[
+                      { label: '作用域', value: scopeWording(hit.scopeType, hit.scopeId) },
+                      { label: '来源可信度', value: trustWording(hit.sourceTrust) },
+                      { label: '得分', value: hit.score.toFixed(3) },
+                      { label: '最后核验', value: stampOf(hit.lastVerifiedAt) },
+                      { label: '置顶', value: hit.pinned ? '是' : '否' },
+                    ]}
+                    log={[{ at: timeOf(hit.lastVerifiedAt), text: '最后一次核验' }]}
+                    note="检索只看生效中的记忆；作用域之外的不在候选集里。" />
+                } />
+              </Fragment>
             ))}
-          </div>
+          </ul>
           : null}
         {props.search !== undefined
           ? <p className="quiet">
-            {`在 ${props.search.considered} 条候选记忆中命中 ${props.search.hits.length} 条，相关度门槛 `
-              + `${props.search.minRelevance.toFixed(2)}，权重 `
+            {`在 ` + props.search.considered + ` 条候选记忆中命中 ` + props.search.hits.length + ` 条，相关度门槛 `
+              + props.search.minRelevance.toFixed(2) + `，权重 `
               + `重要性 ${props.search.weights.importance.toFixed(2)}、置信度 ${props.search.weights.confidence.toFixed(2)}、`
               + `新鲜度 ${props.search.weights.freshness.toFixed(2)}、效用 ${props.search.weights.utility.toFixed(2)}，`
               + `检索于 ${stampOf(props.search.asOf)}。`}
           </p>
           : null}
         {props.search !== undefined && props.search.degraded
-          ? <p className="quiet">{`检索已降级：${props.search.degradedReason}`}</p>
+          ? <p className="quiet">{`检索已降级：` + props.search.degradedReason}</p>
           : null}
       </div>
 
@@ -1390,6 +1717,7 @@ export function LongTermMemoryView(props: {
         : <div className="memory-block">
           <div className="memory-block-head">
             <h3>登记 Android 安装确认公钥</h3>
+            <span className="memory-tag">手机签名</span>
           </div>
           <p className="quiet">
             从手机的记忆页复制公钥 JSON，在这里登记后即可接收该手机确认的记忆候选。
@@ -1411,39 +1739,38 @@ export function LongTermMemoryView(props: {
           或者已经退回过一次。
         </p>
         {props.queueState === 'error'
-          ? <p className="empty">{`读取候选队列失败：${props.error}`}</p>
+          ? <p className="empty">{`读取候选队列失败：` + props.error}</p>
           : props.queueState === 'pending'
             ? <p className="empty">正在读取候选队列……</p>
             : forHuman.length === 0
               ? <p className="empty">没有等待人工确认的候选。</p>
-              : <div className="memory-rows">
+              : <ul className="ledger-list">
                 {forHuman.map(candidate => (
-                  <div className="setting" key={`human-${candidate.candidateId}`}>
-                    <span>
-                      <b>{candidate.content}</b>
-                      <span className="quiet">
-                        {`${scopeWording(candidate.scopeType, candidate.scopeId)} · ${trustWording(candidate.sourceTrust)} · ${candidateStatusWording(candidate.status)}`}
-                      </span>
-                      <span className="quiet">
-                        {`${candidate.proposedByRole || '系统'} 提出 · ${stampOf(candidate.createdAt)}`}
-                      </span>
-                      {candidate.returnedToSessionId !== ''
-                        ? <span className="quiet">{`已退回给 ${candidate.returnedToSessionId}，等待补充上下文。`}</span>
-                        : null}
-                    </span>
-                    <span className="memory-action">
-                      <button type="button" className="action" onClick={() => props.onApprove(candidate)}
-                        aria-label={`通过候选 ${candidate.candidateId}`}
-                        disabled={props.busy}>通过</button>
-                      <button type="button" className="action" onClick={() => props.onReject(candidate)}
-                        aria-label={`不采纳候选 ${candidate.candidateId}`}
-                        disabled={props.busy}>不采纳</button>
-                    </span>
-                  </div>
+                  <Fragment key={'human-' + candidate.candidateId}>
+                    <LedgerRow title={candidate.content} line={candidateLine(candidate.status)}
+                      facts={[
+                        scopeWording(candidate.scopeType, candidate.scopeId) + ' · ' + trustWording(candidate.sourceTrust),
+                        (candidate.proposedByRole || '系统') + ' 提出 · ' + stampOf(candidate.createdAt),
+                        candidate.returnedToSessionId !== ''
+                          ? '已退回给 ' + candidate.returnedToSessionId + '，等待补充上下文。'
+                          : null,
+                      ]}
+                      actions={
+                        <>
+                          <button type="button" className="action" onClick={() => props.onApprove(candidate)}
+                            aria-label={'通过候选 ' + candidate.candidateId}
+                            disabled={props.busy}>通过</button>
+                          <button type="button" className="action" onClick={() => props.onReject(candidate)}
+                            aria-label={'不采纳候选 ' + candidate.candidateId}
+                            disabled={props.busy}>不采纳</button>
+                        </>
+                      } />
+                    <LedgerSlip slip={candidateSlip(candidate)} />
+                  </Fragment>
                 ))}
-              </div>}
+              </ul>}
         {props.queueState === 'ready' && forHuman.length > 0
-          ? <p className="quiet">{`共 ${forHuman.length} 条候选等待人工确认。`}</p>
+          ? <p className="quiet">{`共 ` + forHuman.length + ` 条候选等待人工确认。`}</p>
           : null}
       </div>
 
@@ -1453,50 +1780,44 @@ export function LongTermMemoryView(props: {
           <span className="memory-tag">等待决定</span>
         </div>
         {props.queueState === 'error'
-          ? <p className="empty">{`读取候选队列失败：${props.error}`}</p>
+          ? <p className="empty">{`读取候选队列失败：` + props.error}</p>
           : props.queueState === 'pending'
             ? <p className="empty">正在读取候选队列……</p>
             : props.candidates.length === 0
               ? <p className="empty">队列里还没有候选。</p>
-              : <div className="memory-rows">
+              : <ul className="ledger-list">
                 {props.candidates.map(candidate => (
-                  <div className="setting" key={candidate.candidateId}>
-                    <span>
-                      <b>{candidate.content}</b>
-                      <span className="quiet">
-                        {`${scopeWording(candidate.scopeType, candidate.scopeId)} · ${trustWording(candidate.sourceTrust)} · ${candidateStatusWording(candidate.status)}`}
-                      </span>
-                      <span className="quiet">
-                        {`${candidate.proposedByRole || '系统'} 提出 · ${stampOf(candidate.createdAt)}`}
-                      </span>
-                      {candidate.sourceRefs.length === 0
-                        ? <span className="quiet">没有可核验的来源引用。</span>
-                        : <span className="quiet">
-                          {`来源：${candidate.sourceRefs.map(ref =>
-                            `${ref.kind}:${ref.id}${ref.verified ? '' : '（未核验）'}`).join('、')}`}
-                        </span>}
-                      {candidate.returnedToSessionId !== ''
-                        ? <span className="quiet">{`已退回给 ${candidate.returnedToSessionId}，等待补充上下文（被动退回，不唤醒会话）。`}</span>
-                        : null}
-                      {candidate.reviewNote !== ''
-                        ? <span className="quiet">{`审核意见：${candidate.reviewNote}`}</span>
-                        : null}
-                    </span>
-                    {REVIEWABLE_STATES.includes(candidate.status)
-                      ? <span className="memory-action">
-                        <button type="button" className="action" onClick={() => props.onApprove(candidate)}
-                          aria-label={`通过候选 ${candidate.candidateId}`}
-                          disabled={props.busy}>通过</button>
-                        <button type="button" className="action" onClick={() => props.onReject(candidate)}
-                          aria-label={`不采纳候选 ${candidate.candidateId}`}
-                          disabled={props.busy}>不采纳</button>
-                      </span>
-                      : null}
-                  </div>
+                  <Fragment key={candidate.candidateId}>
+                    <LedgerRow title={candidate.content} line={candidateLine(candidate.status)}
+                      facts={[
+                        scopeWording(candidate.scopeType, candidate.scopeId) + ' · ' + trustWording(candidate.sourceTrust),
+                        (candidate.proposedByRole || '系统') + ' 提出 · ' + stampOf(candidate.createdAt),
+                        candidate.sourceRefs.length === 0
+                          ? '没有可核验的来源引用。'
+                          : '来源：' + candidate.sourceRefs.map(ref =>
+                            ref.kind + ':' + ref.id + (ref.verified ? '' : '（未核验）')).join('、'),
+                        candidate.returnedToSessionId !== ''
+                          ? '已退回给 ' + candidate.returnedToSessionId
+                            + '，等待补充上下文（被动退回，不唤醒会话）。'
+                          : null,
+                        candidate.reviewNote !== '' ? '审核意见：' + candidate.reviewNote : null,
+                      ]}
+                      actions={REVIEWABLE_STATES.includes(candidate.status)
+                        ? <>
+                          <button type="button" className="action" onClick={() => props.onApprove(candidate)}
+                            aria-label={'通过候选 ' + candidate.candidateId}
+                            disabled={props.busy}>通过</button>
+                          <button type="button" className="action" onClick={() => props.onReject(candidate)}
+                            aria-label={'不采纳候选 ' + candidate.candidateId}
+                            disabled={props.busy}>不采纳</button>
+                        </>
+                        : undefined} />
+                    <LedgerSlip slip={candidateSlip(candidate)} />
+                  </Fragment>
                 ))}
-              </div>}
+              </ul>}
         {props.queueState === 'ready' && props.candidates.length > 0
-          ? <p className="quiet">{`队列里共 ${props.candidates.length} 条，其中 ${waiting.length} 条等待决定。`}</p>
+          ? <p className="quiet">{`队列里共 ` + props.candidates.length + ` 条，其中 ` + waiting.length + ` 条等待决定。`}</p>
           : null}
       </div>
 
@@ -1515,22 +1836,37 @@ export function LongTermMemoryView(props: {
             ? <p className="empty">正在读取审核队列……</p>
             : props.reviews.length === 0
               ? <p className="empty">还没有审核记录。</p>
-              : <div className="memory-rows">
+              : <ul className="ledger-list">
                 {props.reviews.map(review => (
-                  <div className="setting" key={review.jobId}>
-                    <span>
-                      <b>{reviewStateWording(review.state)}</b>
-                      <span className="quiet">
-                        {`${review.candidateId || '（无候选）'} · ${review.scopeType}:${review.scopeId}`}
-                      </span>
-                      <span className="quiet">
-                        {`${stampOf(review.preparedAt)}${review.finishedAt === '' ? '' : ` · 结束于 ${stampOf(review.finishedAt)}`}`}
-                      </span>
-                      {review.detail !== '' ? <span className="quiet">{review.detail}</span> : null}
-                    </span>
-                  </div>
+                  <Fragment key={review.jobId}>
+                    <LedgerRow title={'审核 ' + review.jobId} line={reviewLine(review.state)}
+                      facts={[
+                        (review.candidateId || '（无候选）') + ' · ' + review.scopeType + ':' + review.scopeId,
+                        stampOf(review.preparedAt)
+                          + (review.finishedAt === '' ? '' : ' · 结束于 ' + stampOf(review.finishedAt)),
+                        review.detail === '' ? null : review.detail,
+                      ]} />
+                    <LedgerSlip slip={
+                      <Slip no={review.jobId} title={'审核 ' + review.jobId}
+                        fields={[
+                          { label: '任务 ID', value: review.jobId },
+                          { label: '运行 ID', value: review.runId },
+                          { label: '候选', value: review.candidateId || '（无候选）' },
+                          { label: '作用域', value: review.scopeType + ':' + review.scopeId },
+                          { label: '状态', value: reviewStateWording(review.state) },
+                          { label: '准备于', value: stampOf(review.preparedAt) },
+                        ]}
+                        log={[
+                          { at: timeOf(review.preparedAt), text: '审核任务已准备' },
+                          ...(review.finishedAt === ''
+                            ? []
+                            : [{ at: timeOf(review.finishedAt), text: reviewStateWording(review.state) }]),
+                        ]}
+                        note="记忆管理员只带着四个审核工具：它不能写文件、不能派工、也不能发消息。" />
+                    } />
+                  </Fragment>
                 ))}
-              </div>}
+              </ul>}
       </div>
 
       <div className="memory-block">
@@ -1548,22 +1884,40 @@ export function LongTermMemoryView(props: {
             ? <p className="empty">正在读取巡检记录……</p>
             : props.maintenance.length === 0
               ? <p className="empty">还没有巡检记录。</p>
-              : <div className="memory-rows">
+              : <ul className="ledger-list">
                 {props.maintenance.map(run => (
-                  <div className="setting" key={run.runId}>
-                    <span>
-                      <b>{maintenanceStateWording(run.state)}</b>
-                      <span className="quiet">
-                        {`${stampOf(run.at)} · 查看 ${run.checked} 条 · 重复 ${run.duplicates} · 冲突 ${run.conflicts} · 冷置 ${run.expired} · 待复核 ${run.stale}`}
-                      </span>
-                      {run.summary !== '' ? <span className="quiet">{run.summary}</span> : null}
-                      {run.nextAt !== '' ? <span className="quiet">{`下次巡检：${stampOf(run.nextAt)}`}</span> : null}
-                    </span>
-                  </div>
+                  <Fragment key={run.runId}>
+                    <LedgerRow title={'巡检 ' + run.runId} line={maintenanceLine(run.state)}
+                      facts={[
+                        stampOf(run.at) + ' · 查看 ' + run.checked + ' 条 · 重复 ' + run.duplicates
+                          + ' · 冲突 ' + run.conflicts + ' · 冷置 ' + run.expired + ' · 待复核 ' + run.stale,
+                        run.summary === '' ? null : run.summary,
+                        run.nextAt === '' ? null : '下次巡检：' + stampOf(run.nextAt),
+                      ]} />
+                    <LedgerSlip slip={
+                      <Slip no={run.runId} title={'巡检 ' + run.runId}
+                        fields={[
+                          { label: '巡检 ID', value: run.runId },
+                          { label: '状态', value: maintenanceStateWording(run.state) },
+                          { label: '查看', value: run.checked + ' 条' },
+                          { label: '重复', value: String(run.duplicates) },
+                          { label: '冲突', value: String(run.conflicts) },
+                          { label: '冷置', value: String(run.expired) },
+                          { label: '待复核', value: String(run.stale) },
+                        ]}
+                        log={[
+                          { at: timeOf(run.preparedAt), text: '巡检开始' },
+                          ...(run.finishedAt === ''
+                            ? []
+                            : [{ at: timeOf(run.finishedAt), text: maintenanceStateWording(run.state) }]),
+                        ]}
+                        note="巡检是操作员的动作：只有控制台连接密钥能运行它，只读密钥只能查看记录。" />
+                    } />
+                  </Fragment>
                 ))}
-              </div>}
+              </ul>}
         {props.maintenanceState === 'ready' && last !== undefined && last.nextAt !== ''
-          ? <p className="quiet">{`下次巡检安排在 ${stampOf(last.nextAt)}。`}</p>
+          ? <p className="quiet">{`下次巡检安排在 ` + stampOf(last.nextAt) + `。`}</p>
           : null}
         <div className="detail-actions">
           <button type="button" className="action" onClick={props.onInspect} disabled={props.busy}>
@@ -1582,91 +1936,88 @@ export function LongTermMemoryView(props: {
           这里可以改写、置顶和永久删除。改写会存成新版本，旧版本保留溯源但不再参与召回；永久删除会真的抹掉
           这条记忆的正文、同一作用域下同内容的待审副本和关键词索引里的词项，不留指纹、不留归档副本。
         </p>
-        <div className="detail-actions">
-          <button type="button" className="action" aria-pressed={props.includeInactive}
-            onClick={() => props.onIncludeInactiveChange(!props.includeInactive)}>
-            {props.includeInactive ? '只看生效中的记忆' : '显示历史版本与待复核记忆'}
-          </button>
-        </div>
+        <Segmented label="记忆列表的范围" value={props.includeInactive ? 'all' : 'active'}
+          options={[
+            { value: 'active', label: '只看生效中的记忆' },
+            { value: 'all', label: '显示历史版本与待复核记忆' },
+          ]}
+          onChange={value => props.onIncludeInactiveChange(value === 'all')} />
         {props.listState === 'error'
-          ? <p className="empty">{`读取长期记忆失败：${props.error}`}</p>
+          ? <p className="empty">{`读取长期记忆失败：` + props.error}</p>
           : props.listState === 'pending'
             ? <p className="empty">正在读取长期记忆……</p>
             : props.memories.length === 0
               ? <p className="empty">{props.includeInactive ? '还没有任何长期记忆。' : '还没有生效的长期记忆。'}</p>
-              : <div className="memory-rows">
+              : <ul className="ledger-list">
                 {props.memories.map(memory => (
-                  <div className="setting" key={memory.memoryId}>
-                    <span>
-                      {props.editing === memory.memoryId
-                        ? <label className="memory-edit">
-                          <span>新版本正文</span>
-                          <textarea rows={3} value={props.editText} maxLength={1000}
-                            onChange={event => props.onEditTextChange(event.target.value)} />
-                        </label>
-                        : <b>{memory.content}</b>}
-                      <span className="quiet">
-                        {`${scopeWording(memory.scopeType, memory.scopeId)} · ${trustWording(memory.sourceTrust)} · 置信度 ${memory.confidence.toFixed(2)}${memory.pinned ? ' · 已置顶' : ''}`}
-                      </span>
-                      {memory.status === 'active'
-                        ? null
-                        : <span className="quiet">{`状态：${memoryStatusWording(memory.status)}`}</span>}
-                      <span className="quiet">
-                        {`${memory.memoryId} · 最后核验 ${stampOf(memory.lastVerifiedAt)}`}
-                      </span>
-                      {memory.sourceRefs.length === 0
-                        ? <span className="quiet">没有来源引用。</span>
-                        : <span className="quiet">
-                          {`来源：${memory.sourceRefs.map(ref =>
-                            `${ref.kind}:${ref.id}${ref.verified ? '' : '（未核验）'}`).join('、')}`}
-                        </span>}
-                      {props.deleting === memory.memoryId
-                        ? <span className="memory-confirm">
-                          <span className="quiet">
-                            永久删除：这条记忆的正文、同一作用域下同内容的待审副本，以及关键词索引里的词项
-                            都会被抹去，不留指纹、不留归档副本。旧工单与会话按各自规则保留，已有备份不被改写；
-                            同样的事实以后仍可能从原始来源再次被提取出来，那时它是一条新的记忆。
-                          </span>
-                          <span className="memory-action">
-                            <button type="button" className="action" onClick={() => props.onDelete(memory)}
-                              aria-label={`确认永久删除记忆 ${memory.memoryId}`}
-                              disabled={props.busy}>确认永久删除</button>
-                            <button type="button" className="action" onClick={props.onDeleteCancel}
-                              aria-label={`取消永久删除记忆 ${memory.memoryId}`}
-                              disabled={props.busy}>取消</button>
-                          </span>
-                        </span>
-                        : null}
-                    </span>
-                    <span className="memory-action">
-                      {props.editing === memory.memoryId
-                        ? <>
-                          <button type="button" className="action" onClick={() => props.onEditSave(memory)}
-                            aria-label={`保存记忆 ${memory.memoryId} 的新版本`}
-                            disabled={props.busy || props.editText.trim() === ''}>保存为新版本</button>
-                          <button type="button" className="action" onClick={props.onEditCancel}
-                            aria-label={`取消编辑记忆 ${memory.memoryId}`}
-                            disabled={props.busy}>取消</button>
+                  <Fragment key={memory.memoryId}>
+                    <LedgerRow title={memory.content} line={memoryLine(memory.status)}
+                      facts={[
+                        scopeWording(memory.scopeType, memory.scopeId) + ' · ' + trustWording(memory.sourceTrust)
+                          + ' · 置信度 ' + memory.confidence.toFixed(2) + (memory.pinned ? ' · 已置顶' : ''),
+                        memory.memoryId + ' · 最后核验 ' + stampOf(memory.lastVerifiedAt),
+                        memory.status === 'active' ? null : '状态：' + memoryStatusWording(memory.status),
+                        memory.sourceRefs.length === 0
+                          ? '没有来源引用。'
+                          : '来源：' + memory.sourceRefs.map(ref =>
+                            ref.kind + ':' + ref.id + (ref.verified ? '' : '（未核验）')).join('、'),
+                      ]}
+                      actions={
+                        <>
+                          {props.editing === memory.memoryId
+                            ? <label className="memory-edit wide">
+                              <span>新版本正文</span>
+                              <textarea rows={3} value={props.editText} maxLength={1000}
+                                onChange={event => props.onEditTextChange(event.target.value)} />
+                            </label>
+                            : null}
+                          {props.deleting === memory.memoryId
+                            ? <span className="memory-confirm wide">
+                              <span className="quiet">
+                                永久删除：这条记忆的正文、同一作用域下同内容的待审副本，以及关键词索引里的词项
+                                都会被抹去，不留指纹、不留归档副本。旧工单与会话按各自规则保留，已有备份不被改写；
+                                同样的事实以后仍可能从原始来源再次被提取出来，那时它是一条新的记忆。
+                              </span>
+                              <span className="memory-action">
+                                <button type="button" className="action" onClick={() => props.onDelete(memory)}
+                                  aria-label={'确认永久删除记忆 ' + memory.memoryId}
+                                  disabled={props.busy}>确认永久删除</button>
+                                <button type="button" className="action" onClick={props.onDeleteCancel}
+                                  aria-label={'取消永久删除记忆 ' + memory.memoryId}
+                                  disabled={props.busy}>取消</button>
+                              </span>
+                            </span>
+                            : null}
+                          {props.editing === memory.memoryId
+                            ? <>
+                              <button type="button" className="action" onClick={() => props.onEditSave(memory)}
+                                aria-label={'保存记忆 ' + memory.memoryId + ' 的新版本'}
+                                disabled={props.busy || props.editText.trim() === ''}>保存为新版本</button>
+                              <button type="button" className="action" onClick={props.onEditCancel}
+                                aria-label={'取消编辑记忆 ' + memory.memoryId}
+                                disabled={props.busy}>取消</button>
+                            </>
+                            : <>
+                              <button type="button" className="action" onClick={() => props.onEditStart(memory)}
+                                aria-label={'编辑记忆 ' + memory.memoryId}
+                                disabled={props.busy || memory.status !== 'active'}>编辑</button>
+                              <button type="button" className="action" onClick={() => props.onTogglePin(memory)}
+                                aria-label={memory.pinned ? '取消置顶记忆 ' + memory.memoryId : '置顶记忆 ' + memory.memoryId}
+                                disabled={props.busy || memory.status !== 'active'}>{memory.pinned ? '取消置顶' : '置顶'}</button>
+                              <button type="button" className="action" onClick={() => props.onDeleteStart(memory)}
+                                aria-label={'永久删除记忆 ' + memory.memoryId}
+                                disabled={props.busy}>永久删除</button>
+                            </>}
                         </>
-                        : <>
-                          <button type="button" className="action" onClick={() => props.onEditStart(memory)}
-                            aria-label={`编辑记忆 ${memory.memoryId}`}
-                            disabled={props.busy || memory.status !== 'active'}>编辑</button>
-                          <button type="button" className="action" onClick={() => props.onTogglePin(memory)}
-                            aria-label={memory.pinned ? `取消置顶记忆 ${memory.memoryId}` : `置顶记忆 ${memory.memoryId}`}
-                            disabled={props.busy || memory.status !== 'active'}>{memory.pinned ? '取消置顶' : '置顶'}</button>
-                          <button type="button" className="action" onClick={() => props.onDeleteStart(memory)}
-                            aria-label={`永久删除记忆 ${memory.memoryId}`}
-                            disabled={props.busy}>永久删除</button>
-                        </>}
-                    </span>
-                  </div>
+                      } />
+                    <LedgerSlip slip={memorySlip(memory)} />
+                  </Fragment>
                 ))}
-              </div>}
+              </ul>}
         {props.listState === 'ready' && props.memories.length > 0
           ? <p className="quiet">{props.includeInactive
-              ? `共 ${props.memories.length} 条长期记忆（含历史版本与待复核）。`
-              : `共 ${props.memories.length} 条生效中的长期记忆。`}</p>
+              ? '共 ' + props.memories.length + ' 条长期记忆（含历史版本与待复核）。'
+              : '共 ' + props.memories.length + ' 条生效中的长期记忆。'}</p>
           : null}
       </div>
 
@@ -1678,6 +2029,50 @@ export function LongTermMemoryView(props: {
         只有控制台连接密钥能做，只读密钥只能查看。
       </p>
     </section>
+  )
+}
+
+/** The paper slip of one candidate of the queue: the fields it was created with, and the scans it has had since. */
+function candidateSlip(candidate: MemoryCandidateView): ReactElement {
+  return (
+    <Slip no={candidate.candidateId} title={candidate.content}
+      fields={[
+        { label: '候选 ID', value: candidate.candidateId },
+        { label: '作用域', value: scopeWording(candidate.scopeType, candidate.scopeId) },
+        { label: '来源可信度', value: trustWording(candidate.sourceTrust) },
+        { label: '状态', value: candidateStatusWording(candidate.status) },
+        { label: '提出者', value: candidate.proposedByRole || '系统' },
+        { label: '入队于', value: stampOf(candidate.createdAt) },
+      ]}
+      log={[
+        { at: timeOf(candidate.createdAt), text: '候选进入队列' },
+        ...(candidate.returnedToSessionId === ''
+          ? []
+          : [{ at: timeOf(candidate.updatedAt), text: '退回给 ' + candidate.returnedToSessionId }]),
+        ...(candidate.reviewedAt === '' ? [] : [{ at: timeOf(candidate.reviewedAt), text: '审核给出结论' }]),
+      ]}
+      note="候选本身不是记忆：只有一次决定之后它才会成为长期记忆。" />
+  )
+}
+
+/** The paper slip of one memory of the library: the fields it was created with, and the scans it has had since. */
+function memorySlip(memory: MemoryRecordView): ReactElement {
+  return (
+    <Slip no={memory.memoryId} title={memory.content}
+      fields={[
+        { label: '记忆 ID', value: memory.memoryId },
+        { label: '作用域', value: scopeWording(memory.scopeType, memory.scopeId) },
+        { label: '来源可信度', value: trustWording(memory.sourceTrust) },
+        { label: '状态', value: memoryStatusWording(memory.status) },
+        { label: '置信度', value: memory.confidence.toFixed(2) },
+        { label: '最后核验', value: stampOf(memory.lastVerifiedAt) },
+      ]}
+      log={[
+        { at: timeOf(memory.validFrom), text: '生效' },
+        { at: timeOf(memory.lastVerifiedAt), text: '最后核验' },
+        { at: timeOf(memory.updatedAt), text: '更新' },
+      ]}
+      note="记忆的正文、同一作用域下同内容的待审副本和关键词索引里的词项，都由控制面的记忆库持有。" />
   )
 }
 
@@ -1748,7 +2143,8 @@ function maintenanceStateWording(state: string): string {
 /** What one inspection did, in the console's own words. */
 function maintenanceWording(run: MemoryMaintenanceRunView | undefined): string {
   if (run === undefined) return '巡检已运行。'
-  return `巡检${maintenanceStateWording(run.state)}：查看 ${run.checked} 条候选，重复 ${run.duplicates}，冲突 ${run.conflicts}。`
+  return '巡检' + maintenanceStateWording(run.state) + '：查看 ' + run.checked + ' 条候选，重复 ' + run.duplicates
+    + '，冲突 ' + run.conflicts + '。'
 }
 
 /** What a decision did, in the console's own words. */
@@ -1772,7 +2168,7 @@ function trustWording(trust: string): string {
 /** How a scope reads in the console. */
 function scopeWording(scopeType: string, scopeId: string): string {
   if (scopeType === 'user_global') return '全局'
-  if (scopeType === 'node_env') return `机器 ${scopeId.replace(/^node:/, '')}`
-  if (scopeType === 'project') return `项目 ${scopeId.replace(/^project:/, '')}`
+  if (scopeType === 'node_env') return '机器 ' + scopeId.replace(/^node:/, '')
+  if (scopeType === 'project') return '项目 ' + scopeId.replace(/^project:/, '')
   return scopeId
 }

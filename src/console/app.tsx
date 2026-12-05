@@ -10,17 +10,18 @@ import { Icon } from './icons.tsx'
 import { MemoryPage } from './memory.tsx'
 import { HomePage, NodesPage, ProjectsPage, SchedulesPage, SessionsPage, type PageProps } from './pages.tsx'
 import { readPreferences, readSidebarCollapsed, saveSidebarCollapsed } from './preferences.ts'
+import { StateMark } from './primitives.tsx'
 import { SettingsPage } from './settings.tsx'
 
 /** The pages of the console, in the order of the left menu. */
 const PAGES = [
-  { key: 'home', label: '控制面', icon: 'home', crumb: '控制面', title: '今天的工作' },
-  { key: 'projects', label: '项目', icon: 'project', crumb: '项目', title: '项目' },
-  { key: 'sessions', label: 'PM / Worker 会话', icon: 'chat', crumb: 'PM / Worker 会话', title: '执行会话' },
-  { key: 'schedules', label: '定时任务', icon: 'clock', crumb: '定时任务', title: '定时任务' },
-  { key: 'memory', label: '记忆', icon: 'memory', crumb: '记忆', title: '记忆' },
-  { key: 'nodes', label: '节点部署', icon: 'node', crumb: '节点部署', title: '节点部署' },
-  { key: 'settings', label: '设置', icon: 'settings', crumb: '设置', title: '设置' },
+  { key: 'home', label: '控制面', icon: 'home', title: '今天的工作' },
+  { key: 'projects', label: '项目', icon: 'project', title: '项目' },
+  { key: 'sessions', label: 'PM / Worker 会话', icon: 'chat', title: '执行会话' },
+  { key: 'schedules', label: '定时任务', icon: 'clock', title: '定时任务' },
+  { key: 'memory', label: '记忆', icon: 'memory', title: '记忆' },
+  { key: 'nodes', label: '节点部署', icon: 'node', title: '节点部署' },
+  { key: 'settings', label: '设置', icon: 'settings', title: '设置' },
 ] as const
 
 /** The page the address bar names, or the home page. */
@@ -176,8 +177,7 @@ export function App(): ReactElement {
           ))}
         </nav>
         <div className={`side-status${online === undefined ? ' unknown' : online ? '' : ' offline'}`} title={collapsed ? nodeStatus : undefined}>
-          <span className="dot" />
-          <span className="side-status-label">{nodeStatus}</span>
+          <StateMark state={online === undefined ? 'waiting' : online ? 'live' : 'flag'} word={nodeStatus} />
         </div>
       </aside>
       <button type="button" id="scrim" className="scrim" aria-label="关闭菜单" hidden={!menu}
@@ -188,7 +188,6 @@ export function App(): ReactElement {
             aria-expanded={menu} onClick={() => setMenu(value => !value)}>
             <Icon name="menu" />
           </button>
-          <span className="crumb">{current.crumb}</span>
           <span className="is-demo">
             {stream === 'connected' ? '实时连接' : '重连中'}
             {gap ? ' · 部分历史事件已过期' : ''}

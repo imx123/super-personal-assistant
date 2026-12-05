@@ -12,10 +12,15 @@
  * The form is a component of its own because two pages open it: the long-term memory page and the node deployment page.
  * It reads nothing and starts nothing by itself — the nodes it offers are given to it — and it writes only through the
  * console's own API.
+ *
+ * It is a waybill like every other record of this console: the fields below are what the operator may write, the paper slip
+ * above them is what will actually be sent, and the scan log on that slip is the form's own history — what was read, what
+ * was asked for, and what the control plane answered.
  */
 import { useState, type ReactElement } from 'react'
 import { ConsoleApiError, messageOf, registerMemoryStatementKey, revokeMemoryStatementKey,
   type MemoryStatementKeyView } from './api.ts'
+import { Slip, type SlipScan } from './primitives.tsx'
 
 /** One node the key may be registered for. */
 export interface MemoryKeyNode {
@@ -114,6 +119,11 @@ function revokedWording(key: MemoryStatementKeyView): string {
   return `已撤销：节点 ${key.nodeId} 的安装 ${key.installationId} 的密钥 ${key.keyId} 已经不能再签名。`
 }
 
+/** The moment of one step, as the slip's scan log reads it. */
+function timeOf(at: Date): string {
+  return at.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
 /**
  * The form: read the phone's public JSON, name the node, and register or revoke the key.
  *
@@ -142,6 +152,8 @@ export function MemoryKeyForm(props: {
   const [status, setStatus] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  /** What this form has done so far: the scan log on the slip. */
+  const [scans, setScans] = useState<SlipScan[]>([])
 
   const node = nodeId.trim()
   const installation = installationId.trim()
@@ -160,6 +172,11 @@ export function MemoryKeyForm(props: {
   if (node === '') missingRevoke.push('节点 ID')
   if (!isIdentifier(installation)) missingRevoke.push('安装 ID')
   if (!isIdentifier(keyName)) missingRevoke.push('密钥 ID')
+
+  /** One more step of this form's own history. */
+  const scan = (text: string): void => {
+    setScans(current => [...current, { at: timeOf(new Date()), text }])
+  }
 
   /**
    * Read the JSON the operator pasted, and fill the fields it carries.
@@ -183,6 +200,7 @@ export function MemoryKeyForm(props: {
     setPublicKey(parsed.publicKey)
     // What was pasted is public and now lives in the three fields: the box itself is emptied.
     setPasted('')
+    scan('读取了手机上的公开 JSON')
     const said = parsed.nodeId
     const current = nodeId.trim()
     const opened = props.defaultNodeId ?? ''
@@ -200,10 +218,12 @@ export function MemoryKeyForm(props: {
     setBusy(true)
     setError('')
     setStatus('')
+    scan('操作员确认登记这把公钥')
     void registerMemoryStatementKey({ nodeId: node, installationId: installation, keyId: keyName, publicKey: keyMaterial })
       .then(answer => {
         setStatus(registeredWording(answer.key))
         setConfirming('')
+        scan('控制面登记了这把公钥')
       }, (reason: unknown) => {
         setError(refusalWording(reason))
       })
@@ -216,10 +236,12 @@ export function MemoryKeyForm(props: {
     setBusy(true)
     setError('')
     setStatus('')
+    scan('操作员确认撤销这把公钥')
     void revokeMemoryStatementKey({ nodeId: node, installationId: installation, keyId: keyName })
       .then(answer => {
         setStatus(revokedWording(answer.key))
         setConfirming('')
+        scan('控制面撤销了这把公钥')
       }, (reason: unknown) => {
         setError(refusalWording(reason))
       })
@@ -240,6 +262,17 @@ export function MemoryKeyForm(props: {
         </button>
       </div>
       {pasteError !== '' ? <p className="notice warning">{pasteError}</p> : null}
+
+      {/* The waybill of this registration: what the control plane will be told, and what this form has done so far. */}
+      <Slip no={installation === '' ? '未填写' : installation} title="这把公钥会怎样被登记"
+        fields={[
+          { label: '节点 ID', value: node === '' ? '—' : node },
+          { label: '安装 ID', value: installation === '' ? '—' : installation },
+          { label: '密钥 ID', value: keyName === '' ? '—' : keyName },
+          { label: '公钥', value: keyMaterial === '' ? '—' : keyMaterial },
+        ]}
+        log={scans}
+        note="这张面单只写公开公钥。私钥与节点密钥不会出现在这里，也不会被发走。" />
 
       <label htmlFor="memory-key-installation">
         <span>安装 ID（installationId）</span>
@@ -280,9 +313,11 @@ export function MemoryKeyForm(props: {
         : null}
 
       <div className="detail-actions">
-        <button type="button" className="action primary" onClick={() => setConfirming('register')}
+        <button type="button" className="action primary"
+          onClick={() => { setConfirming('register'); scan('操作员要求登记这把公钥') }}
           disabled={busy || missingRegister.length > 0}>登记这把公钥</button>
-        <button type="button" className="action danger" onClick={() => setConfirming('revoke')}
+        <button type="button" className="action danger"
+          onClick={() => { setConfirming('revoke'); scan('操作员要求撤销这把公钥') }}
           disabled={busy || missingRevoke.length > 0}>撤销这把公钥</button>
         {props.onClose === undefined
           ? null

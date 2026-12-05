@@ -1,5 +1,43 @@
 # Superagent 项目交接
 
+## 2026-12-05 阶段 4.4 收尾：Web 控制台 finish review（ship）与 DESIGN.md
+
+- 出图流程重建：之前的截图早于最后几处源码改动，出图脚本也已不在工作区。子代理用「当前组件 + 合成示例数据渲染成自包含 HTML（内联当前 `console.css`）→ `impeccable.cmd shot`」重建，产出 `.impeccable\review\desktop.png`（1440×900）、`mobile.png`（390×844）与 13 组 `web-*`（各 2 张）。临时文件已删除。
+- 独立 finish review 第一轮 `disposition: fix`（8 条），全部落实后重拍 30 张，复验 `disposition: ship`：
+  1. 首页表格删掉契约没有的「状态」列，线形 + 状态词并入「最近一次扫描」格，`colSpan` 改 5。
+  2. 需要处理的行右侧给出主操作「去决定」（授权申请滚到同页「需要你决定」区，其它 flag 行就地展开面单），非 flag 行仍是「展开」。
+  3. 时间戳加 `var(--mono)`：表格扫描时间、`.event-time`、`LedgerRow` 事实里的时间戳（文字未改）。
+  4. 删除 `.crumb` 标题上方小标签（`app.tsx` / `console.css` / 测试 fixture）。
+  5. `<details>` 默认三角统一隐藏并自绘折角（线宽 1.75px，与 `icons.tsx` 一致）。
+  6. 收回规格外颜色角色：删除 `--ok-on-desk`/`--green`；成功与提示改用墨色 + 行首横线；`.action.danger` 去掉旗红；`#201f1a`/`#26251f`/`#2c4a78`/`#a4c6ff`/`#fff` 换成契约令牌。旗红仍只用于「需要你处理」与「失败」。
+  7. `.section-heading` 去掉 `justify-content:space-between`，状态标记回到它描述的对象旁。
+  8. `.memory-block.is-log` 的虚线边框改实线灰线，虚线只留给未证实。
+- 主 Agent 独立复核：`pnpm typecheck` 退出码 0；`npx vitest run console` 11 文件 / 136 项通过；`detect --json --changed` 返回 `[]`（第 6 条最初用左侧色条，被 `side-tab` 拦下，改为行首横线后清零）。
+- 评审留下的不阻塞残留（已按「未写入系统」记录）：三处规格外非语义色（`scrollbar-color:#3d3b33`、`.scrim` 的 `#00000088`、`.router-proposal .action.primary:hover` 的 `#000`）；`.metrics`/`.metric` 无 JSX 引用的死样式；`.is-demo` 类名承载「实时连接/重连中」与内容不符；移动端「最近一次扫描」格里状态词重复一次；真实后端下的运行态未验证。
+- `DESIGN.md` 已写（项目根 `E:\projects\super personal assistant\DESIGN.md`，313 行；sidecar `.impeccable\design.json`，schemaVersion 2），两端共用一个世界。
+- 全部改动未提交。
+
+## 2026-12-05 控制台界面重做：其余页面（阶段 3）【重建段落】
+
+> 说明：这一节与下一节原为未提交的交接内容，在 2026-12-05 13:29 的一次误覆盖中丢失（当时写文件时只保留了标题行）。会话日志里没有原文，以下按本次会话自身的记录重建，事实与当时一致，措辞不是原文。
+
+- 阶段 3 重做的页面：项目、PM/Worker 会话、定时任务、节点部署（主代理）；记忆、设置、手机配对（两个子代理）。`LedgerRow` 移到 `primitives.tsx`；新增 5 个控制台测试文件。
+- 验证：typecheck 通过；7 个 spec 共 105 项通过；`pnpm build` 通过；`detect --json --changed` 返回 `[]`；全量 36 失败 / 2262 通过，失败集合与基线一致（无新增失败）。
+- 当时留下的待确认口径（都不阻塞）：
+  - 节点离线记 flag、未知记 unconfirmed。
+  - 持久历史事实用蓝线、短期日志行用灰线。**已在阶段 4.4 更新**：虚线只留给未证实，短期日志改实线灰线。
+  - 长期记忆永久删除的二次确认放在行内。
+  - 已配对手机放在六位码面板 `Segmented` 的第二页签。
+  - 设置与配对页的状态词是新拟的。
+
+## 2026-12-04 控制台界面重做：设计系统与控制面首页（阶段 1、2）【重建段落】
+
+- 视觉方向（用户拍板）：主体「物流面单」，「潮汐表」时间轴只出现在 Web 控制面首页；桌面深色、安卓浅色（安卓另备深色方案）。状态必须「线形 + 文字」同时表达；`reading/ready/unknown/failed/stopped/forwarding/router/done` 含义不变，「HTTP 成功不等于任务成功」「unknown 表示无法证实」不得被弱化。
+- 阶段 1（已验收）：重写 `superagent/src/console/console.css`；新增 `primitives.tsx`（`StateMark` / `Segmented` / `Slip` / `TideTimeline`）；`app.tsx` 接入；`tests/console-primitives.spec.ts` 4 项通过。
+- 阶段 2：`pages.tsx` 新增 `Chain` / `chainsOf` / `TodayWork`、共享 `LedgerRow` 与各 `*Line` 状态映射；首页按 FIRST VIEWPORT 重排；转发提议改为唯一纸质面单；删除重复区块。
+- 测试基础设施修复：`vitest.config.ts` 改 `resolve.preserveSymlinks: true`；全量基线从 154 失败降到 37 失败，无新增失败。
+- 后端接口、任务状态机、签名与权限边界未动；未新增运行时依赖（React 18 + 手写 CSS）。
+
 ## 2026-12-04 合入 12/10 Windows / Android 试用候选
 
 - Astra 的控制面补丁以 e23a3a0 为父版本重放，内容核对后合入本地 next 的 b4453e6。独立 Android 工程的补丁提交为 e70c7eb，合入后补充可截图的试用构建和文档，主线为 eb1ed6f。
