@@ -1,6 +1,6 @@
 # super personal assistant
 
-Tested on Windows with Node.js 26.12.1, DSH Desktop 0.2.2.0 and Microsoft Edge. [简体中文](README.zh-CN.md)
+[简体中文](README.zh-CN.md)
 
 > **Independent development baseline derived from the [dsh-superagent research prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)** (upstream commit `8c32a9dc5d72c033816c6a8110b37f40cf94fba4`). This repository is not an official DeepSeek product and is not endorsed by DeepSeek. The upstream MIT license and copyright are retained in [LICENSE-MIT](LICENSE-MIT); see [NOTICE](NOTICE) for attribution.
 
@@ -9,6 +9,10 @@ Tested on Windows with Node.js 26.12.1, DSH Desktop 0.2.2.0 and Microsoft Edge. 
 > We have adapted it for publication, so it is not identical to our internal version or the implementation described in *Exploring Super-agent Design: Towards a More Autonomous Agent System*. Some designs discussed in the article are directions for future development and are not implemented in this prototype.
 
 The standalone console uses one DSH execution node. Its Router can dispatch standalone work or create a project. A project PM can assign work to Workers and review their results. The browser also shows activity, sessions and scheduled PM messages. [Current handoff](project_handoff.md)
+
+The console is built on a waybill-style design system: the control-plane home page carries a tide-table timeline, and the external event subscriptions live in Settings.
+
+An Android phone can pair with the console using a six-digit code and join as a secondary node. It runs Worker turns, syncs permissions and memory, and shares notification text or selected documents only for the sources you opt in. The Android implementation lives in [superagent-android](https://github.com/imx123/superagent-android).
 
 The original [DeepSeek Harness](https://www.deepseek.com/en/harness/) bundle is a separate entry point. Its GitHub and optional Feishu sources let it open a work item and answer in the original conversation, for example with a pull request.
 
@@ -40,6 +44,7 @@ Start with the [handoff](project_handoff.md), [console guide](docs/017-console.z
 - [015 Node deployment](docs/015-node-deployment.zh-CN.md): control-plane plus independent DSH node deployment and operations (Chinese)
 - [016 Control-plane TLS](docs/016-control-plane-tls.zh-CN.md): viewer authentication, SSE and reverse-proxy TLS guidance (Chinese)
 - [017 Console](docs/017-console.zh-CN.md): Router, projects, sessions, schedules and settings (Chinese)
+- [Phone native sources](docs/phone-native-sources.zh-CN.md): paired Android notification sources, notification text sharing and scoped permission deadlines (Chinese)
 
 See the [execution log](docs/roadmap/PHASE3_5_EXECUTION_LOG.md) for acceptance results and the [archive](docs/archive/README.md) for earlier plugin documentation.
 
