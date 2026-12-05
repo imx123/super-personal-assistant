@@ -770,6 +770,43 @@ interface ExternalSourcePreset {
 }
 
 const ANDROID_NOTIFICATION = 'android-notification'
+const PHONE_CONTENT_MODE_LABELS = {
+  metadata: '仅应用包名和通知时间',
+  title: '附标题，不含正文',
+  full: '附标题和正文',
+}
+type PhoneContentMode = keyof typeof PHONE_CONTENT_MODE_LABELS
+
+function phoneContentMode(value: unknown): PhoneContentMode {
+  return value === 'title' || value === 'full' ? value : 'metadata'
+}
+
+function phoneContentField(path: string): boolean {
+  return path === 'contentMode' || path === 'payload.contentMode'
+}
+
+function subscriptionPhoneContentMode(subscription: ExternalSubscription): PhoneContentMode {
+  return phoneContentMode(subscription.fields.find(field => phoneContentField(field.path) && field.op === 'exact')?.value)
+}
+
+function PhoneContentModeSelect({ id, value, disabled, onChange }: {
+  id: string; value: PhoneContentMode; disabled: boolean; onChange: (value: PhoneContentMode) => void
+}): ReactElement {
+  return (
+    <div className="form-block">
+      <label htmlFor={id}>最多共享哪些通知内容</label>
+      <select id={id} value={value} disabled={disabled} aria-describedby={`${id}-note`}
+        onChange={event => onChange(phoneContentMode(event.target.value))}>
+        {Object.entries(PHONE_CONTENT_MODE_LABELS).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
+      </select>
+      <p id={`${id}-note`} className={value === 'metadata' ? 'quiet' : 'notice warning'}>
+        {value === 'metadata'
+          ? '默认不共享标题或正文。手机端也必须单独允许这个应用。'
+          : '只有手机端也为这个应用允许相应内容，才会共享文字。所选会话及其模型服务商可以看到并可能保留共享文字。'}
+      </p>
+    </div>
+  )
+}
 const SYNTHETIC_EXTERNAL_SOURCES: ExternalSourcePreset[] = [
   { id: 'synthetic-group-chat', label: '模拟群聊', eventType: 'group.message', groupId: true },
   { id: 'synthetic-sms', label: '模拟短信', eventType: 'sms.received', groupId: false },
@@ -882,6 +919,7 @@ export function ExternalSubscriptions(props: { subscriptions: ExternalSubscripti
   sessions: SessionView[]; refresh: () => void }): ReactElement {
   const rowAction = useAction(props.refresh)
   const [retarget, setRetarget] = useState<Record<string, string>>({})
+  const [contentDraft, setContentDraft] = useState<Record<string, PhoneContentMode>>({})
   const busy = rowAction.state.busy
 
   // The last disposition of each subscription: what the events it saw really did. A control plane that does not have
@@ -904,6 +942,23 @@ export function ExternalSubscriptions(props: { subscriptions: ExternalSubscripti
       '目标会话已更新')
   }
 
+  const changePhoneContent = (subscription: ExternalSubscription, mode: PhoneContentMode): void => {
+    if (rowAction.state.busy || mode === subscriptionPhoneContentMode(subscription)) return
+    rowAction.run(async () => {
+      await updateExternalSubscription(subscription.subscriptionId, {
+        fields: [
+          ...subscription.fields.filter(field => !phoneContentField(field.path)),
+          { path: 'contentMode', op: 'exact', value: mode },
+        ],
+      })
+      setContentDraft(current => {
+        const next = { ...current }
+        delete next[subscription.subscriptionId]
+        return next
+      })
+    }, '通知共享范围已更新')
+  }
+
   return (
     <div className="ledger" aria-label="外部事件订阅记录">
         <p className="quiet">
@@ -917,13 +972,16 @@ export function ExternalSubscriptions(props: { subscriptions: ExternalSubscripti
               const label = EXTERNAL_SOURCES.find(item => item.id === subscription.sourceId)?.label ?? subscription.sourceId
               const dual = isDualLayer(subscription)
               const isPhone = subscription.sourceId === ANDROID_NOTIFICATION
+              const savedPhoneContent = subscriptionPhoneContentMode(subscription)
+              const selectedPhoneContent = contentDraft[subscription.subscriptionId] ?? savedPhoneContent
               return (
                 <LedgerRow key={subscription.subscriptionId}
                   title={`${label} · ${subscription.eventTypes.join('、')}`}
                   line={externalLine(subscription.status)}
                   facts={[
-                    subscription.fields.map(field =>
+                    subscription.fields.filter(field => !isPhone || !phoneContentField(field.path)).map(field =>
                       `${field.path} ${EXTERNAL_FIELD_OP[field.op] ?? field.op}「${field.value}」`).join('；') || null,
+                    isPhone ? `通知共享上限：${PHONE_CONTENT_MODE_LABELS[savedPhoneContent]}` : null,
                     dual ? '目标：没有固定目标（由 Router 分流）' : `目标：${subscription.targetRole} ${subscription.targetSessionId}`,
                     `投递：${EXTERNAL_DELIVERY_MODE[subscription.deliveryMode] ?? subscription.deliveryMode}`,
                     externalRateWording(subscription),
@@ -952,10 +1010,24 @@ export function ExternalSubscriptions(props: { subscriptions: ExternalSubscripti
                               </option>
                             ))}
                           </select>
+                          {isPhone && savedPhoneContent !== 'metadata'
+                            && retarget[subscription.subscriptionId]
+                            && retarget[subscription.subscriptionId] !== subscription.targetSessionId
+                            ? <p className="notice warning wide">更新后，新会话及其模型服务商可以看到并可能保留之后共享的通知文字。</p> : null}
                           <button type="button" className="action" disabled={busy}
                             onClick={() => changeTarget(subscription.subscriptionId)}>更新目标</button>
                         </>
                       )}
+                      {isPhone ? (
+                        <div className="wide">
+                          <PhoneContentModeSelect id={`external-content-${subscription.subscriptionId}`}
+                            value={selectedPhoneContent} disabled={busy}
+                            onChange={value => setContentDraft(current => ({ ...current, [subscription.subscriptionId]: value }))} />
+                          <button type="button" className="action"
+                            disabled={busy || selectedPhoneContent === savedPhoneContent}
+                            onClick={() => changePhoneContent(subscription, selectedPhoneContent)}>更新通知共享范围</button>
+                        </div>
+                      ) : null}
                       <button type="button" className="action danger" disabled={busy}
                         onClick={() => cancel(subscription.subscriptionId)}>取消订阅</button>
                     </>
@@ -984,6 +1056,7 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
   const [phoneTarget, setPhoneTarget] = useState('')
   const [phoneDevice, setPhoneDevice] = useState('')
   const [phonePackage, setPhonePackage] = useState('')
+  const [phoneContent, setPhoneContent] = useState<PhoneContentMode>('metadata')
   const [dualLayer, setDualLayer] = useState(false)
   const [routeHint, setRouteHint] = useState('')
   const [emitSourceId, setEmitSourceId] = useState('synthetic-group-chat')
@@ -1026,12 +1099,14 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
           fields: [
             { path: 'nodeId', op: 'exact', value: phoneDevice },
             { path: 'packageName', op: 'exact', value: packageName },
+            { path: 'contentMode', op: 'exact', value: phoneContent },
           ],
           targetSessionId: phoneTarget,
           deliveryMode: 'direct_designated',
         })
         setPhonePackage('')
         setPhoneTarget('')
+        setPhoneContent('metadata')
       }, '外部事件订阅已创建')
       return
     }
@@ -1125,8 +1200,9 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
                   <input id="external-phone-package" value={phonePackage} maxLength={223} required spellCheck={false}
                     autoCapitalize="none" disabled={createAction.state.busy}
                     onChange={event => setPhonePackage(event.target.value)} placeholder="com.example.app" />
-                  <p className="quiet">手机端也要允许这个应用。只转发应用包名和通知时间，不转发标题或正文。</p>
                 </div>
+                <PhoneContentModeSelect id="external-phone-content" value={phoneContent} disabled={createAction.state.busy}
+                  onChange={setPhoneContent} />
               </>
             ) : (
               <div className="form-block">

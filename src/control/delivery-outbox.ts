@@ -127,7 +127,7 @@ export type DeliveryContext =
   | { readonly kind: 'stream_digest'; readonly subscriptionId: string; readonly fromSeq: number; readonly toSeq: number }
   | { readonly kind: 'denial_review'; readonly noticeId: string; readonly scopeKey: string }
   | { readonly kind: 'external_wakeup'; readonly subscriptionId: string; readonly sourceId: string;
-    readonly androidSource?: AndroidNotificationSource;
+    readonly androidSource?: AndroidNotificationSource; readonly ephemeralAndroidText?: true;
     readonly eventId: string; readonly revision: number }
 
 /** One delivery of one coordination, as the durable record holds it. */
@@ -1282,7 +1282,8 @@ export function readContext(raw: string): DeliveryContext | undefined {
       return typeof value.subscriptionId === 'string' && typeof value.sourceId === 'string' && typeof value.eventId === 'string'
         && typeof value.revision === 'number' && Number.isInteger(value.revision) && value.revision >= 1
         ? { kind: 'external_wakeup', subscriptionId: value.subscriptionId, sourceId: value.sourceId,
-          eventId: value.eventId, revision: value.revision, ...(androidSource ? { androidSource } : {}) }
+          eventId: value.eventId, revision: value.revision, ...(androidSource ? { androidSource } : {}),
+          ...(value.ephemeralAndroidText === true ? { ephemeralAndroidText: true as const } : {}) }
         : undefined
     }
     default:

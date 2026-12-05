@@ -834,6 +834,18 @@ export class ControlPlaneServer {
         return json(res, out.status, out.body)
       }
       // Installation-signed source observations need no connected Android Worker and cannot open the console.
+      const notificationPolicy = /^\/v1\/nodes\/([^/]+)\/external-notifications\/policy$/.exec(url.pathname)
+      if (method === 'GET' && notificationPolicy) {
+        const node = decodeURIComponent(notificationPolicy[1]!)
+        this.nodeOwner(req, node)
+        const packages = url.searchParams.getAll('packageName')
+        if (packages.length !== 1 || [...url.searchParams.keys()].length !== 1) {
+          throw new HttpError(400, 'Expected one application package')
+        }
+        res.setHeader('Cache-Control', 'no-store')
+        const contentMode = this.control.androidNotificationPolicy(node, packages[0]!)
+        return json(res, 200, { contentMode })
+      }
       const notificationSource = /^\/v1\/nodes\/([^/]+)\/external-notifications$/.exec(url.pathname)
       if (method === 'POST' && notificationSource) {
         const node = decodeURIComponent(notificationSource[1]!)
@@ -842,7 +854,7 @@ export class ControlPlaneServer {
           throw new HttpError(415, 'Expected JSON')
         }
         res.setHeader('Cache-Control', 'no-store')
-        const body = await readJson(req, 4096)
+        const body = await readJson(req, 8192)
         this.nodeOwner(req, node)
         await this.control.receiveAndroidNotification(node, body)
         return json(res, 202, { accepted: true })

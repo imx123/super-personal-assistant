@@ -13,7 +13,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AndroidPairingControl } from '../src/console/phone-pairing.tsx'
 import { AndroidShortCodePanel } from '../src/console/phone-pairing-code.tsx'
-import { ExternalForms } from '../src/console/pages.tsx'
+import { ExternalForms, ExternalSubscriptions } from '../src/console/pages.tsx'
 import { SettingsPage } from '../src/console/settings.tsx'
 
 interface Call { path: string; method: string; body: unknown }
@@ -93,7 +93,12 @@ function installFetch(): void {
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
     calls.push({ path, method, body })
     if (path === '/v1/overview') return respond(OVERVIEW)
-    if (path === '/v1/console/external-subscriptions' && method === 'POST') return respond({ subscription: { subscriptionId: 'fixture' } })
+    if (path === '/v1/console/external-subscriptions' && method === 'POST') {
+      return respond({ subscription: { subscriptionId: 'fixture' } })
+    }
+    if (path === '/v1/console/external-subscriptions/fixture-old' && method === 'PUT') {
+      return respond({ subscription: { subscriptionId: 'fixture-old' } })
+    }
     if (path === '/v1/console/router/options') return respond(ROUTER_OPTIONS)
     if (path === '/v1/console/settings') {
       if (method === 'PUT') return respond({ ...RUNTIME, values: { ...RUNTIME.values, ...(body as object) } })
@@ -390,7 +395,10 @@ it('offers paired-phone notifications only as a subscription, with explicit phon
   expect(container.querySelector('#external-dual-layer')).toBeNull()
   expect(container.querySelector('#external-route-hint')).toBeNull()
   expect(container.textContent).not.toContain('424242')
-  expect(container.textContent).toContain('不转发标题或正文')
+  expect(container.textContent).toContain('默认不共享标题或正文')
+  const content = container.querySelector<HTMLSelectElement>('#external-phone-content')!
+  expect(content.value).toBe('metadata')
+  expect([...content.options].map(option => option.value)).toEqual(['metadata', 'title', 'full'])
   const phone = container.querySelector<HTMLSelectElement>('#external-phone')!
   const target = container.querySelector<HTMLSelectElement>('#external-target')!
   const pkg = container.querySelector<HTMLInputElement>('#external-phone-package')!
@@ -410,7 +418,61 @@ it('offers paired-phone notifications only as a subscription, with explicit phon
       sourceId: 'android-notification', eventTypes: ['notification.posted'], targetSessionId: 'fixture-worker',
       deliveryMode: 'direct_designated',
       fields: [{ path: 'nodeId', op: 'exact', value: 'phone-1' },
-        { path: 'packageName', op: 'exact', value: 'com.example.fixture' }],
+        { path: 'packageName', op: 'exact', value: 'com.example.fixture' },
+        { path: 'contentMode', op: 'exact', value: 'metadata' }],
     },
+  })
+})
+
+it('requires an explicit choice before sharing text and warns about both the phone and model provider', async () => {
+  const container = mount(createElement(ExternalForms, {
+    refresh: () => {}, sessions: [{ projectId: 'p1', nodeId: 'desktop', workspace: '', status: 'running',
+      toolProfile: '', createdAt: '', updatedAt: '', sessionId: 'fixture-worker', role: 'worker' }],
+  }))
+  const source = container.querySelector<HTMLSelectElement>('#external-source')!
+  act(() => { fill(source, 'android-notification') })
+  await flush()
+  const content = container.querySelector<HTMLSelectElement>('#external-phone-content')!
+  act(() => { fill(content, 'full') })
+  expect(calls.filter(call => call.path === '/v1/console/external-subscriptions')).toEqual([])
+  expect(container.textContent).toContain('只有手机端也为这个应用允许相应内容')
+  expect(container.textContent).toContain('模型服务商可以看到并可能保留')
+  act(() => {
+    fill(container.querySelector<HTMLSelectElement>('#external-phone')!, 'phone-1')
+    fill(container.querySelector<HTMLInputElement>('#external-phone-package')!, 'com.example.fixture')
+    fill(container.querySelector<HTMLSelectElement>('#external-target')!, 'fixture-worker')
+  })
+  act(() => { submit(source.closest('form')!) })
+  await flush()
+  expect(calls.find(call => call.path === '/v1/console/external-subscriptions')?.body)
+    .toMatchObject({ fields: expect.arrayContaining([{ path: 'contentMode', op: 'exact', value: 'full' }]) })
+  expect(content.value).toBe('metadata')
+})
+
+it('renders existing subscriptions as metadata-only and edits their sharing scope explicitly', async () => {
+  const scopedFields = [{ path: 'nodeId', op: 'exact', value: 'phone-1' },
+    { path: 'packageName', op: 'exact', value: 'com.example.fixture' }]
+  const container = mount(createElement(ExternalSubscriptions, {
+    refresh: () => {}, sessions: [], dispositions: [],
+    subscriptions: [{
+      sourceId: 'android-notification', subscriptionId: 'fixture-old', eventTypes: ['notification.posted'],
+      fields: scopedFields, targetSessionId: 'fixture-worker', targetRole: 'worker', deliveryMode: 'direct_designated',
+      status: 'active', targetProjectId: '', targetTicketId: '', targetAssignmentId: '', targetAssignmentEpoch: 0,
+      ratePerMinute: 3, leaseExpiresAt: '', lastDeliveredAt: '', createdAt: '', updatedAt: '', reason: '', contextRef: '',
+    }],
+  }))
+  const content = container.querySelector<HTMLSelectElement>('#external-content-fixture-old')!
+  expect(content.value).toBe('metadata')
+  expect(container.textContent).toContain('通知共享上限：仅应用包名和通知时间')
+  const save = button(container, '更新通知共享范围')
+  expect(save.disabled).toBe(true)
+  act(() => { fill(content, 'title') })
+  expect(save.disabled).toBe(false)
+  expect(calls.some(call => call.method === 'PUT')).toBe(false)
+  act(() => { save.click() })
+  await flush()
+  expect(calls.find(call => call.method === 'PUT')).toEqual({
+    method: 'PUT', path: '/v1/console/external-subscriptions/fixture-old',
+    body: { fields: [...scopedFields, { path: 'contentMode', op: 'exact', value: 'title' }] },
   })
 })

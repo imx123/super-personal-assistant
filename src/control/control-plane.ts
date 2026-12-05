@@ -53,7 +53,8 @@ import { NodeExecutor, type DeliveryOutcome } from './executor.ts'
 import { ExternalSubscriptionError, EventSubscriptionService, type ExternalDispositionView, type ExternalEmitResult,
   type ExternalSubscriptionInput, type ExternalSubscriptionPatch, type ExternalSubscriptionView,
   type SyntheticEvent } from './event-subscriptions.ts'
-import { androidNotificationCanonical, readAndroidNotification, scopedAndroidNotificationId } from './android-notification-source.ts'
+import { androidNotificationCanonical, readAndroidNotification, scopedAndroidNotificationId,
+  validNotificationPackage, type AndroidNotificationLevel } from './android-notification-source.ts'
 import { asksForAuthority, asksForIrreversible, FAST_ROUTE_MIN_CONFIDENCE, fastRoute, type FastRouteDecision, type FastRouteFacts, type FastRouteOutcome,
   type FastRouteStage, type FastRouteTarget } from './fast-router.ts'
 import { pmReportKey, pmReportMessage, type PmReportFacts } from './pm-report.ts'
@@ -2843,6 +2844,16 @@ export class ControlPlane {
         now: () => this.now(),
         androidSourceActive: source => this.nodeIsAndroid(source.nodeId)
           && this.ingress.currentInstallationKey(source.nodeId, source.installationId, source.keyId),
+        androidTextTargetReady: sessionId => {
+          const session = this.sessions.get(sessionId)
+          if (!session || session.role === 'router') return false
+          // The phone trial must not leak content into an unverified default/fallback model or a substitute node.
+          // Outside it, send only to the operator-selected existing Session, using its deployment's configured route.
+          if (process.env.SUPERAGENT_PHONE_TRIAL !== '1') return true
+          const target = phoneTarget(process.env, this.dispatch.primaryNodeId)
+          return target !== undefined && target !== null && this.nodeOfSession(sessionId) === target.primary
+            && this.nodes.get(target.primary)?.capabilities?.includes(trialM4Capability(target.provider)) === true
+        },
         nodeId: () => this.options.nodeId,
         backendId: () => CONTROL_BACKEND,
         session: sessionId => this.sessions.get(sessionId),
@@ -8245,21 +8256,27 @@ export class ControlPlane {
     }
   }
 
+  androidNotificationPolicy(nodeId: string, packageName: string): AndroidNotificationLevel {
+    if (!this.nodeIsAndroid(nodeId)) throw new OperatorError(403, 'This node cannot use Android notification sources')
+    if (!validNotificationPackage(packageName)) throw new OperatorError(400, 'Invalid application package')
+    return this.externalEvents.androidNotificationPolicy(nodeId, packageName)
+  }
+
   /** An observation from an authenticated Android installation; nobody can publish it as an operator tool. */
   async receiveAndroidNotification(nodeId: string, value: unknown): Promise<void> {
     const event = readAndroidNotification(nodeId, value)
     if (event === undefined) throw new OperatorError(400, 'Invalid notification observation')
-    const { source, eventId, packageName, signature } = event
+    const { source, eventId, packageName, signature, content } = event
     if (!this.nodeIsAndroid(nodeId) || !this.ingress.verifyUserConfirmation(nodeId, {
       installationId: source.installationId,
       keyId: source.keyId,
-      canonicalInput: androidNotificationCanonical(source, eventId, packageName),
+      canonicalInput: androidNotificationCanonical(source, eventId, packageName, content),
       signature,
     }).ok) {
       throw new OperatorError(403, 'This installation cannot publish Android notifications')
     }
     try {
-      await this.externalEvents.emitAndroidNotification(scopedAndroidNotificationId(source, eventId), packageName, source)
+      await this.externalEvents.emitAndroidNotification(scopedAndroidNotificationId(source, eventId), packageName, source, content)
     } catch (error) {
       if (error instanceof ExternalSubscriptionError) throw new OperatorError(error.status, error.reason)
       throw error
