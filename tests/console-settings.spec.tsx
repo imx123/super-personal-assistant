@@ -13,6 +13,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AndroidPairingControl } from '../src/console/phone-pairing.tsx'
 import { AndroidShortCodePanel } from '../src/console/phone-pairing-code.tsx'
+import { ExternalForms } from '../src/console/pages.tsx'
 import { SettingsPage } from '../src/console/settings.tsx'
 
 interface Call { path: string; method: string; body: unknown }
@@ -92,6 +93,7 @@ function installFetch(): void {
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
     calls.push({ path, method, body })
     if (path === '/v1/overview') return respond(OVERVIEW)
+    if (path === '/v1/console/external-subscriptions' && method === 'POST') return respond({ subscription: { subscriptionId: 'fixture' } })
     if (path === '/v1/console/router/options') return respond(ROUTER_OPTIONS)
     if (path === '/v1/console/settings') {
       if (method === 'PUT') return respond({ ...RUNTIME, values: { ...RUNTIME.values, ...(body as object) } })
@@ -363,4 +365,52 @@ it('writes the review harness when asked', async () => {
     + `<h1 class="page-title">设置</h1>${settings.innerHTML}`
     + `<section class="panel padded"><h2>手机配对</h2>${shortCode.innerHTML}${legacy.innerHTML}</section>`
     + `</main></div>`)
+})
+
+it('offers paired-phone notifications only as a subscription, with explicit phone, app and target', async () => {
+  const fields = { projectId: 'p1', nodeId: 'desktop', workspace: '', status: 'running', toolProfile: '',
+    createdAt: '', updatedAt: '' }
+  const container = mount(createElement(ExternalForms, {
+    refresh: () => {}, sessions: [
+      { ...fields, sessionId: 'router', role: 'router' },
+      { ...fields, sessionId: 'fixture-worker', role: 'worker' },
+      { ...fields, sessionId: 'unavailable-worker', role: 'worker', deliverable: false },
+    ],
+  }))
+  expect(calls.some(call => call.path === '/v1/console/android-code-pairing')).toBe(false)
+  const source = container.querySelector<HTMLSelectElement>('#external-source')!
+  const emitter = container.querySelector<HTMLSelectElement>('#external-emit-source')!
+  expect([...source.options].map(option => option.value)).toContain('android-notification')
+  expect([...emitter.options].map(option => option.value)).not.toContain('android-notification')
+
+  act(() => { fill(source, 'android-notification') })
+  await flush()
+  expect(calls.some(call => call.path === '/v1/console/android-code-pairing')).toBe(true)
+  expect(container.querySelector('#external-keyword')).toBeNull()
+  expect(container.querySelector('#external-dual-layer')).toBeNull()
+  expect(container.querySelector('#external-route-hint')).toBeNull()
+  expect(container.textContent).not.toContain('424242')
+  expect(container.textContent).toContain('不转发标题或正文')
+  const phone = container.querySelector<HTMLSelectElement>('#external-phone')!
+  const target = container.querySelector<HTMLSelectElement>('#external-target')!
+  const pkg = container.querySelector<HTMLInputElement>('#external-phone-package')!
+  expect([...target.options].map(option => option.value)).toEqual(['', 'fixture-worker'])
+  expect(phone.value).toBe('')
+  expect(target.value).toBe('')
+  const form = source.closest('form')!
+  act(() => { submit(form) })
+  await flush()
+  expect(calls.some(call => call.path === '/v1/console/external-subscriptions')).toBe(false)
+
+  act(() => { fill(phone, 'phone-1'); fill(target, 'fixture-worker'); fill(pkg, 'com.example.fixture') })
+  act(() => { submit(form) })
+  await flush()
+  expect(calls.find(call => call.path === '/v1/console/external-subscriptions')).toEqual({
+    path: '/v1/console/external-subscriptions', method: 'POST', body: {
+      sourceId: 'android-notification', eventTypes: ['notification.posted'], targetSessionId: 'fixture-worker',
+      deliveryMode: 'direct_designated',
+      fields: [{ path: 'nodeId', op: 'exact', value: 'phone-1' },
+        { path: 'packageName', op: 'exact', value: 'com.example.fixture' }],
+    },
+  })
 })

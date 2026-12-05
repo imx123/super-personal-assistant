@@ -12,6 +12,7 @@
  * may only watch itself, a superior may only name a subordinate it really governs, and the two-layer routing is a
  * person's own choice.
  */
+import { generateKeyPairSync, sign } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,6 +21,7 @@ import type { Assignment, ProjectProfile, Ticket, Trigger } from '../src/core/in
 import { ControlPlane } from '../src/control/control-plane.ts'
 import type { SyntheticEvent } from '../src/control/event-subscriptions.ts'
 import type { DeliveryOutbox } from '../src/control/delivery-outbox.ts'
+import { NodeRegistry } from '../src/control/node-registry.ts'
 import type { SingleNodeResolver } from '../src/control/node-resolver.ts'
 import { FetchControlPlaneServer as ControlPlaneServer } from './fixtures/fetch-servers.ts'
 import { FakeNode } from '../src/node/fake-node.ts'
@@ -30,6 +32,16 @@ const SECRET = 'external-secret'
 const API_TOKEN = 'external-api-token'
 const START = '2026-01-01T00:00:00.000Z'
 const NODE_ID = 'local'
+const PHONE_ID = 'phone-00000001-0000-0000-0000-000000000000'
+const SECOND_PHONE_ID = 'phone-00000002-0000-0000-0000-000000000000'
+const PHONE_TOKEN = 'a'.repeat(43)
+const SECOND_PHONE_TOKEN = 'b'.repeat(43)
+const PRIMARY_TOKEN = 'fixture-external-primary-token'
+const PKG = 'com.example.fixture'
+const INSTALLATION = 'fixture-installation'
+const KEY_ID = 'fixture-key'
+const KEYS = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+const PUBLIC_KEY = KEYS.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url')
 /** The group the unit uses; it is fictional, and no chat service is contacted. */
 const GROUP = 'group-release'
 const GROUP_NAME = '发布演练群'
@@ -40,6 +52,7 @@ let server: ControlPlaneServer | undefined
 /** The address the tool API listens on, so a test may call it with a Session token. */
 let baseUrl = ''
 let node: ControllableNode
+let registry: NodeRegistry | undefined
 /** The clock of the control plane, which a test moves when a window has to pass. */
 let clock = START
 
@@ -101,6 +114,7 @@ interface Opened {
 }
 
 interface OpenOptions {
+  withAndroidSources?: boolean
   externalSubscriptionCap?: number
   externalWorkerQuota?: number
   externalProjectQuota?: number
@@ -116,8 +130,15 @@ async function open(options: OpenOptions = {}): Promise<Opened> {
   clock = START
   const root = join(directory, 'workspaces')
   node = new ControllableNode({ nodeId: NODE_ID, root, now: () => START })
+  if (options.withAndroidSources) {
+    registry = new NodeRegistry({ nodes: [{ nodeId: NODE_ID, displayName: 'Fixture Windows', url: 'http://127.0.0.1:1',
+      token: PRIMARY_TOKEN, backendId: 'dsh', isPrimary: true }], createPort: () => node })
+    registry.addEnrolledAndroid(PHONE_ID, 'Fixture phone', PHONE_TOKEN)
+    registry.addEnrolledAndroid(SECOND_PHONE_ID, 'Another fixture phone', SECOND_PHONE_TOKEN)
+  }
   control = new ControlPlane({ dbPath: join(directory, 'control.sqlite'), nodeId: NODE_ID, node, secret: SECRET,
     workspaceRoot: root, now: () => clock, confirmationTimeoutMs: 50,
+    ...(registry ? { nodes: registry } : {}),
     ...(options.externalSubscriptionCap === undefined ? {} : { externalSubscriptionCap: options.externalSubscriptionCap }),
     ...(options.externalWorkerQuota === undefined ? {} : { externalWorkerQuota: options.externalWorkerQuota }),
     ...(options.externalProjectQuota === undefined ? {} : { externalProjectQuota: options.externalProjectQuota }) })
@@ -353,6 +374,8 @@ afterEach(async () => {
   server = undefined
   await control?.close().catch(() => {})
   control = undefined
+  registry?.close()
+  registry = undefined
   if (directory) rmSync(directory, { recursive: true, force: true })
   directory = ''
 })
@@ -1373,5 +1396,141 @@ describe('what the target reads', () => {
     expect(JSON.stringify(control!.auditEntries({ limit: 50 }))).not.toContain('abcdefghijklmnop')
     // The secret is not in the envelope either: the payload is redacted there.
     expect(wakesOf(worker)[0]).not.toContain('abcdefghijklmnop')
+  })
+})
+
+/** This signer intentionally builds the Android wire format independently of the server parser. */
+function androidEvent(id: number, signedFor = PHONE_ID, packageName = PKG, timestamp = Date.parse(clock)) {
+  const eventId = id.toString(16).padStart(64, '0')
+  const postedAt = String(timestamp)
+  const input = ['superagent.android.external-notification.v1', signedFor, INSTALLATION, KEY_ID,
+    eventId, packageName, postedAt].map(field => `${Buffer.byteLength(field, 'utf8')}:${field}`).join('')
+  const signature = sign('sha256', Buffer.from(input, 'utf8'), KEYS.privateKey).toString('base64url')
+  return { installationId: INSTALLATION, keyId: KEY_ID, eventId, packageName, postedAt, signature }
+}
+
+function phoneRequest(body: unknown, credential = PHONE_TOKEN, nodeId = PHONE_ID,
+  media = 'application/json'): Promise<Response> {
+  return fetch(`${baseUrl}/v1/nodes/${nodeId}/external-notifications`, {
+    method: 'POST', headers: { authorization: `Bearer ${credential}`, 'content-type': media },
+    body: JSON.stringify(body),
+  })
+}
+
+async function installFixtureKey(address: { url: string }, nodeId = PHONE_ID): Promise<void> {
+  const response = await post(address, `/v1/console/nodes/${nodeId}/memory/keys`,
+    { installationId: INSTALLATION, keyId: KEY_ID, publicKey: PUBLIC_KEY })
+  expect(response.status, await response.text()).toBe(200)
+}
+
+function phoneSubscription(targetSessionId: string, nodeId = PHONE_ID) {
+  return { sourceId: 'android-notification', eventTypes: ['notification.posted'], targetSessionId,
+    deliveryMode: 'direct_designated',
+    fields: [{ path: 'nodeId', op: 'exact', value: nodeId }, { path: 'packageName', op: 'exact', value: PKG }] }
+}
+
+describe('the external notification source of an enrolled Android phone', () => {
+  it('requires the paired node bearer, fresh signed metadata and a matching operator subscription', async () => {
+    const { address, worker } = await open({ withAndroidSources: true })
+    await installFixtureKey(address)
+
+    expect((await phoneRequest(androidEvent(1), API_TOKEN)).status).toBe(401)
+    expect((await phoneRequest(androidEvent(1), SECOND_PHONE_TOKEN)).status).toBe(403)
+    expect((await phoneRequest(androidEvent(1))).status).toBe(403) // no Windows opt-in
+    expect((await post(address, '/v1/console/external-subscriptions', phoneSubscription(worker))).status).toBe(201)
+    expect((await phoneRequest(androidEvent(1), PHONE_TOKEN, PHONE_ID, 'text/plain')).status).toBe(415)
+    expect((await phoneRequest({ ...androidEvent(1), title: 'should never enter the envelope' })).status).toBe(400)
+    expect((await phoneRequest({ ...androidEvent(1), postedAt: Date.parse(clock) })).status).toBe(400)
+    expect((await phoneRequest({ ...androidEvent(1), eventId: '2'.repeat(64) })).status).toBe(403) // tampered
+    expect((await phoneRequest(androidEvent(1, PHONE_ID, 'com.example.other'))).status).toBe(403) // signed, off-scope
+    expect((await phoneRequest(androidEvent(1, PHONE_ID, PKG, Date.parse(clock) - 300_000))).status).toBe(403)
+    expect((await phoneRequest(androidEvent(1, PHONE_ID, PKG, Date.parse(clock) + 300_000))).status).toBe(403)
+    expect((await emit(address, { sourceId: 'android-notification', eventType: 'notification.posted',
+      eventId: 'f'.repeat(64), payload: { nodeId: PHONE_ID, packageName: PKG, postedAt: String(Date.parse(clock)) } })).status)
+      .toBe(403)
+    expect(wakesOf(worker)).toEqual([])
+    expect(ledger()).toEqual([])
+  })
+
+  it('sends only app and timestamp to the chosen Session, and reuses durable dedup and rate limiting', async () => {
+    const { address, worker, pm } = await open({ withAndroidSources: true })
+    await installFixtureKey(address)
+    await installFixtureKey(address, SECOND_PHONE_ID)
+    const response = await post(address, '/v1/console/external-subscriptions', phoneSubscription(worker))
+    expect(response.status).toBe(201)
+    const { subscription } = await response.json() as { subscription: { subscriptionId: string } }
+
+    // Even a different paired phone with the fixture key and identical event ID does not match the chosen source.
+    expect((await phoneRequest(androidEvent(1, SECOND_PHONE_ID), SECOND_PHONE_TOKEN, SECOND_PHONE_ID)).status).toBe(403)
+    const first = await phoneRequest(androidEvent(1))
+    expect(first.status, await first.clone().text()).toBe(202)
+    expect(await first.json()).toEqual({ accepted: true })
+    expect((await phoneRequest(androidEvent(1))).status).toBe(202)
+    for (const id of [2, 3, 4]) expect((await phoneRequest(androidEvent(id))).status).toBe(202)
+    const wakes = wakesOf(worker)
+    expect(wakes).toHaveLength(3)
+    expect(wakes[0]).toContain('untrusted_external_event')
+    expect(wakes[0]).toContain(`packageName: ${PKG}`)
+    expect(wakes[0]).toContain(`postedAt: ${Date.parse(clock)}`)
+    expect(wakes[0]).not.toContain(INSTALLATION)
+    expect(wakes[0]).not.toContain(KEY_ID)
+    expect(wakesOf(pm.sessionId)).toEqual([])
+    expect(wakesOf('router')).toEqual([])
+    expect(ledger().map(row => row.status)).toEqual(['sent', 'sent', 'sent', 'throttled'])
+    expect(ledger()[0]).toMatchObject({ subscription_id: subscription.subscriptionId })
+    expect((await post(address, `/v1/console/external-subscriptions/${subscription.subscriptionId}/cancel`, {})).status).toBe(200)
+    expect((await phoneRequest(androidEvent(5))).status).toBe(403)
+    expect(wakesOf(worker)).toHaveLength(3)
+  })
+
+  it('does not publish from a revoked installation or a removed paired node', async () => {
+    const { address, worker } = await open({ withAndroidSources: true })
+    await installFixtureKey(address)
+    expect((await post(address, '/v1/console/external-subscriptions', phoneSubscription(worker))).status).toBe(201)
+    expect((await post(address, `/v1/console/nodes/${PHONE_ID}/memory/keys/revoke`, {
+      installationId: INSTALLATION, keyId: KEY_ID,
+    })).ok).toBe(true)
+    expect((await phoneRequest(androidEvent(1))).status).toBe(403)
+    expect(registry!.removeEnrolledAndroid(PHONE_ID)).toBe(true)
+    expect((await phoneRequest(androidEvent(1))).status).toBe(401)
+    expect(wakesOf(worker)).toEqual([])
+  })
+
+
+  it('revalidates a paired installation after a dispatch has already been accepted before sending', async () => {
+    const { address, worker } = await open({ withAndroidSources: true })
+    await installFixtureKey(address)
+    expect((await post(address, '/v1/console/external-subscriptions', phoneSubscription(worker))).status).toBe(201)
+    const hold = new Hold()
+    holdResolution(worker, hold, () => ledger().some(row => row.status === 'dispatching'))
+    const inProgress = phoneRequest(androidEvent(1))
+    await hold.arrive()
+    try {
+      expect((await post(address, `/v1/console/nodes/${PHONE_ID}/memory/keys/revoke`, {
+        installationId: INSTALLATION, keyId: KEY_ID,
+      })).ok).toBe(true)
+    } finally {
+      hold.release()
+    }
+    expect((await inProgress).status).toBe(202)
+    expect(wakesOf(worker)).toEqual([])
+    expect(ledger().map(row => row.status)).toEqual(['blocked'])
+  })
+  it('requires exact phone and app fields and a direct, named non-Router target', async () => {
+    const { address, worker } = await open({ withAndroidSources: true })
+    const input = phoneSubscription(worker)
+    expect((await post(address, '/v1/console/external-subscriptions', { ...input, fields: [input.fields[0]] })).status)
+      .toBe(400)
+    expect((await post(address, '/v1/console/external-subscriptions', { ...input,
+      fields: [input.fields[0], { ...input.fields[1], op: 'prefix' }] })).status).toBe(400)
+    expect((await post(address, '/v1/console/external-subscriptions', { ...input, deliveryMode: 'dual_layer_router' })).status)
+      .toBe(400)
+    expect((await post(address, '/v1/console/external-subscriptions', { ...input, targetSessionId: 'router' })).status)
+      .toBe(400)
+    const response = await post(address, '/v1/console/external-subscriptions', input)
+    expect(response.status).toBe(201)
+    const { subscription } = await response.json() as { subscription: { subscriptionId: string } }
+    expect((await put(address, `/v1/console/external-subscriptions/${subscription.subscriptionId}`,
+      { targetSessionId: 'router' })).status).toBe(400)
   })
 })

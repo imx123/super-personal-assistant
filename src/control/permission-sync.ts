@@ -79,7 +79,7 @@ const MAX_CONFIRMED = 500
  * hold a retain-list, and a control plane that never saw the whole reach of a grant may still apply it.
  */
 export type PermissionOperation =
-  | 'grant' | 'expand' | 'narrow' | 'revoke' | 'change_scope' | 'change_expiry' | 'revoke_resource'
+  | 'grant' | 'expand' | 'narrow' | 'revoke' | 'change_scope' | 'change_expiry' | 'revoke_resource' | 'change_resource_expiry'
 
 /** The kinds of evidence that a change was made by the user's own hand. */
 export type PermissionEvidenceType = 'ui_interaction_session' | 'system_authentication'
@@ -204,6 +204,8 @@ export interface PermissionGrant {
   readonly appGroup?: string
   readonly resourceScope: readonly string[]
   readonly expiry?: string
+  /** Deadlines apply only to already held resources. */
+  readonly resourceExpiries?: Readonly<Record<string, string>>
 }
 
 /** One applied change of an object, with the state it left behind. */
@@ -431,6 +433,7 @@ export interface PermissionPullResponse {
    * it as `false` and must keep a change of that operation in its own durable queue instead of sending it.
    */
   readonly exactResourceRevoke: boolean
+  readonly exactResourceExpiry?: boolean
 }
 
 /** One change as a device sends it: the record and the signature of it. */
@@ -499,7 +502,7 @@ function sameFields(value: Record<string, unknown>, fields: readonly string[]): 
 }
 
 const OPERATIONS: readonly PermissionOperation[] =
-  ['grant', 'expand', 'narrow', 'revoke', 'change_scope', 'change_expiry', 'revoke_resource']
+  ['grant', 'expand', 'narrow', 'revoke', 'change_scope', 'change_expiry', 'revoke_resource', 'change_resource_expiry']
 const EVIDENCES: readonly PermissionEvidenceType[] = ['ui_interaction_session', 'system_authentication']
 const SYNC_STATUSES: readonly PermissionClaimedStatus[] =
   ['applied_local_pending_sync', 'synced', 'conflict_pending_user', 'sync_blocked']
@@ -677,6 +680,9 @@ export function decodePermissionChange(value: unknown): PermissionDecoded<Permis
   // meaning along: it names exactly one resource, it carries no expiry, it resolves no conflict and it is not about the
   // user as a whole. The `app` and `appGroup` it may carry are part of the grant key it acts on — they narrow the object
   // the subtraction reaches, they never widen it.
+  if (operation === 'change_resource_expiry' && (resources.length !== 1 || resolves !== undefined || scope.value.kind !== 'canonical' || !['tool','phone-use'].includes(capability))) {
+    return { ok: false, code: 'invalid_record', error: 'A resource deadline needs one known canonical capability and one resource' }
+  }
   if (operation === 'revoke_resource') {
     if (resources.length !== 1) {
       return { ok: false, code: 'invalid_record', error: 'A revoke of one resource names exactly one resource' }
@@ -826,7 +832,7 @@ function later(left: string | undefined, right: string | undefined): string | un
 }
 
 /** The grant a change describes. */
-function grantOf(record: PermissionChangeRecord): PermissionGrant {
+function grantOf(record: Pick<PermissionGrant,'capability'|'app'|'appGroup'|'resourceScope'|'expiry'>): PermissionGrant {
   return {
     capability: record.capability,
     ...(record.app === undefined ? {} : { app: record.app }),
@@ -844,6 +850,35 @@ function grantOf(record: PermissionChangeRecord): PermissionGrant {
  * the one thing they are about. Narrowing or retiming a capability that is not there is refused: there is nothing to
  * narrow.
  */
+function termOf(grant: PermissionGrant, name: string): string | undefined {
+  return grant.resourceExpiries && Object.hasOwn(grant.resourceExpiries,name) ? grant.resourceExpiries[name] : undefined
+}
+
+function terms(grant: PermissionGrant, keep: readonly string[], other?: PermissionGrant): Pick<PermissionGrant,'resourceExpiries'> {
+  const entries = keep.flatMap(name => {
+    const deadline = earlier(termOf(grant,name), other && termOf(other,name))
+    return deadline === undefined ? [] : [[name,deadline]]
+  })
+  return entries.length ? { resourceExpiries:Object.fromEntries(entries) } : {}
+}
+
+/** Compute rights at read time; deadlines survive idle periods and process restarts. */
+export function effectiveResourceGrant(grant: PermissionGrant, now: string, exact: boolean): PermissionGrant {
+  if (!grant.resourceExpiries) return grant
+  const {resourceExpiries, ...rest} = grant
+  const active = grant.resourceScope.filter(name => {
+    const at = termOf(grant,name)
+    return at === undefined || Date.parse(now) < Date.parse(at)
+  })
+  // An older device cannot enforce a future exact deadline offline: give it a conservative whole-grant ceiling.
+  if (!exact) {
+    const expiry = Object.values(resourceExpiries).map(at => moment(at) ?? "1970-01-01T00:00:00.000Z")
+      .reduce<string | undefined>(earlier,grant.expiry)
+    return { ...rest, resourceScope:active, ...(expiry === undefined ? {} : {expiry}) }
+  }
+  return {...grant, resourceScope:active}
+}
+
 function applyOperation(state: readonly PermissionGrant[], record: PermissionChangeRecord):
 { ok: true; state: PermissionGrant[] } | { ok: false; error: string } {
   const key = grantKey(record)
@@ -858,14 +893,14 @@ function applyOperation(state: readonly PermissionGrant[], record: PermissionCha
       const grant = current ?? grantOf(record)
       return { ok: true, state: [...rest, { capability: grant.capability,
         ...(grant.app === undefined ? {} : { app: grant.app }), ...(grant.appGroup === undefined ? {} : { appGroup: grant.appGroup }),
-        resourceScope: scope, ...(expiry === undefined ? {} : { expiry }) }] }
+        resourceScope: scope, ...terms(grant, scope), ...(expiry === undefined ? {} : { expiry }) }] }
     }
     case 'narrow': {
       if (current === undefined) return { ok: false, error: 'There is no grant of that capability to narrow' }
       const scope = intersect(current.resourceScope, record.resourceScope)
       if (scope.length === 0) return { ok: true, state: rest }
       const expiry = earlier(current.expiry, record.expiry)
-      return { ok: true, state: [...rest, { ...current, resourceScope: scope, ...(expiry === undefined ? {} : { expiry }) }] }
+      return { ok: true, state: [...rest, { ...grantOf(current), ...terms(current,scope), resourceScope: scope, ...(expiry === undefined ? {} : { expiry }) }] }
     }
     case 'revoke':
       return { ok: true, state: rest }
@@ -879,15 +914,22 @@ function applyOperation(state: readonly PermissionGrant[], record: PermissionCha
       // A grant that reaches nothing any more is no grant at all: it is dropped the way a narrow that leaves nothing
       // drops it, so the state never carries a reach that no device can prove.
       if (scope.length === 0) return { ok: true, state: rest }
-      return { ok: true, state: [...rest, { ...current, resourceScope: scope }] }
+      return { ok: true, state: [...rest, { ...grantOf(current), ...terms(current,scope), resourceScope: scope }] }
     }
     case 'change_scope': {
       if (current === undefined) return { ok: false, error: 'There is no grant of that capability to change' }
-      return { ok: true, state: [...rest, { ...current, resourceScope: [...record.resourceScope] }] }
+      return { ok: true, state: [...rest, { ...grantOf(current), ...terms(current,record.resourceScope), resourceScope: [...record.resourceScope] }] }
+    }
+    case 'change_resource_expiry': {
+      const name = record.resourceScope[0]!
+      if (!current?.resourceScope.includes(name)) return {ok:false,error:'No exact grant to retime'}
+      const entries = Object.entries(current.resourceExpiries ?? {}).filter(([key]) => key !== name)
+      if (record.expiry !== undefined) entries.push([name, record.expiry])
+      return {ok:true,state:[...rest,{...grantOf(current), ...(entries.length ? {resourceExpiries:Object.fromEntries(entries)} : {})}]}
     }
     case 'change_expiry': {
       if (current === undefined) return { ok: false, error: 'There is no grant of that capability to change' }
-      return { ok: true, state: [...rest, { ...grantOf(record), resourceScope: current.resourceScope }] }
+      return { ok: true, state: [...rest, { ...grantOf(record), resourceScope: current.resourceScope, ...terms(current,current.resourceScope) }] }
     }
   }
 }
@@ -909,7 +951,7 @@ function mergeStates(left: readonly PermissionGrant[], right: readonly Permissio
     const scope = intersect(one.resourceScope, other.resourceScope)
     if (scope.length === 0) continue
     const expiry = earlier(one.expiry, other.expiry)
-    merged.push({ ...one, resourceScope: scope, ...(expiry === undefined ? {} : { expiry }) })
+    merged.push({ ...grantOf(one), ...terms(one,scope,other), resourceScope: scope, ...(expiry === undefined ? {} : { expiry }) })
   }
   return merged
 }
@@ -927,15 +969,19 @@ function applyWithoutBase(head: readonly PermissionGrant[], record: PermissionCh
   const rest = head.filter(grant => grantKey(grant) !== key)
   if (record.operation === 'revoke') return rest
   if (current === undefined) return rest
+  if (record.operation === 'change_resource_expiry') {
+    const result = applyOperation(head, record)
+    return result.ok ? mergeStates(head,result.state) : rest
+  }
   if (record.operation === 'change_scope') {
-    return [...rest, { ...current, resourceScope: [...record.resourceScope] }]
+    return [...rest, { ...grantOf(current), ...terms(current,record.resourceScope), resourceScope: [...record.resourceScope] }]
   }
   if (record.operation === 'change_expiry') {
     return [...rest, { ...current, ...(record.expiry === undefined ? {} : { expiry: record.expiry }) }] }
   const scope = intersect(current.resourceScope, record.resourceScope)
   if (scope.length === 0) return rest
   const expiry = earlier(current.expiry, record.expiry)
-  return [...rest, { ...current, resourceScope: scope, ...(expiry === undefined ? {} : { expiry }) }]
+  return [...rest, { ...grantOf(current), ...terms(current,scope), resourceScope: scope, ...(expiry === undefined ? {} : { expiry }) }]
 }
 
 /**
@@ -1019,7 +1065,7 @@ export class PermissionSyncHub {
    * open conflict. A conflict is always in the answer, whatever the cursor is, so an old cursor can never step over one.
    */
   pull(deviceId: string, after: number, epoch: string, known: readonly string[] = [],
-    exactResourceRevoke = false): PermissionPullResponse {
+    exactResourceRevoke = false, exactResourceExpiry = false): PermissionPullResponse {
     if (identifier(epoch) === undefined) {
       throw new PermissionSyncError(400, 'invalid_record', 'The request must name a valid installation epoch')
     }
@@ -1035,7 +1081,7 @@ export class PermissionSyncHub {
     if (!newInstallation && device.sequenceRegressed) {
       throw new PermissionSyncError(409, 'device_sequence_regression', 'Use a new installation epoch before reconciling')
     }
-    const answer = this.answer(after, known, epoch, newInstallation ? 0 : device.lastDeviceSeq, exactResourceRevoke)
+    const answer = this.answer(after, known, epoch, newInstallation ? 0 : device.lastDeviceSeq, exactResourceRevoke, exactResourceExpiry)
     const revision = answer.revision
     if (newInstallation) {
       this.writeDevice({ deviceId, installationEpoch: epoch, epochs: [...(device?.epochs ?? []), epoch],
@@ -1047,8 +1093,23 @@ export class PermissionSyncHub {
   }
 
   /** The answer to a pull, without touching the state of the device that asked. */
+  deadlineAllows(sessionId: string, resources: readonly string[]): boolean {
+    // The synchronized policy restricts the real ingress. It cannot confer any role or Mandate.
+    const key = JSON.stringify([permissionScopeKey({kind:'canonical',controlSessionId:sessionId}),
+      JSON.stringify(['tool',null,null])])
+    const state = this.store.get(KV.control.permission.scope(key))
+    if (!state) return true
+    const now = Date.parse(this.host.now())
+    for (const grant of state.effective) for (const name of resources) {
+      if (!grant.resourceScope.includes(name)) continue
+      const at = earlier(grant.expiry, termOf(grant,name))
+      if (at !== undefined && !(now < Date.parse(at))) return false
+    }
+    return true
+  }
+
   private answer(after: number, known: readonly string[], installationEpoch: string, lastDeviceSeq: number,
-    exactResourceRevoke = false): PermissionPullResponse {
+    exactResourceRevoke = false, exactResourceExpiry = false): PermissionPullResponse {
     const revision = this.revision()
     const byScope = new Map<string, PermissionScopeView>()
     for (const key of this.store.keys(KV.control.permission.scope)) {
@@ -1058,7 +1119,7 @@ export class PermissionSyncHub {
       const conflictId = state.conflictId ?? existing?.conflictId
       byScope.set(state.scopeKey, { scopeKey: state.scopeKey, scope: state.scope,
         revision: Math.max(existing?.revision ?? 0, state.revision),
-        effective: [...(existing?.effective ?? []), ...state.effective],
+        effective: [...(existing?.effective ?? []), ...state.effective.map(grant => effectiveResourceGrant(grant, this.host.now(), exactResourceExpiry))],
         ...(conflictId === undefined ? {} : { conflictId }) })
     }
     const scopes = [...byScope.values()].sort((left, right) => left.scopeKey < right.scopeKey ? -1 : left.scopeKey > right.scopeKey ? 1 : 0)
@@ -1070,6 +1131,7 @@ export class PermissionSyncHub {
       // A device that did not opt in is never handed a record it cannot parse: the increments of the restrict-only
       // operation stay out of its answer. It still gets the whole state, the cursor and the confirmations, so nothing
       // of the old contract is taken away from it.
+      if (!exactResourceExpiry && entry.change.operation === 'change_resource_expiry') continue
       if (!exactResourceRevoke && entry.change.operation === 'revoke_resource') continue
       changes.push({ revision: entry.revision, change: entry.change })
     }
@@ -1094,7 +1156,7 @@ export class PermissionSyncHub {
     return { installationEpoch, lastDeviceSeq, revision, after, scopes, changes, conflicts,
       resolutions: this.resolutionReceipts(),
       confirmedChangeIds: [...new Set([...confirmed, ...requested])],
-      ...(gap ? { gap: true } : {}), exactResourceRevoke: true }
+      ...(gap ? { gap: true } : {}), exactResourceRevoke: true, exactResourceExpiry:true }
   }
 
   /**

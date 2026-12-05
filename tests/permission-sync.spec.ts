@@ -29,7 +29,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { ControlPlane } from '../src/control/control-plane.ts'
 import { NodeRegistry } from '../src/control/node-registry.ts'
-import { deriveDeviceAuthKey, permissionScopeKey, signPermissionChange,
+import { deriveDeviceAuthKey, effectiveResourceGrant, permissionScopeKey, signPermissionChange,
   type PermissionChangeRecord, type PermissionScope } from '../src/control/permission-sync.ts'
 import { ANDROID_BACKEND_ID, type NodeCommand, type NodeEvent, type NodePort } from '../src/shared/protocol.ts'
 import { FetchControlPlaneServer as ControlPlaneServer } from './fixtures/fetch-servers.ts'
@@ -700,6 +700,35 @@ describe('the revoke of one exact resource', () => {
     }
     // Nothing was written down.
     expect(control.pullPermissionState(PHONE.nodeId, 0, EPOCH).revision).toBe(0)
+  })
+
+  it('applies the deadline at equality even without a new grant revision; parsing errors never extend a deadline', () => {
+    const boundary='2027-01-01T00:00:00.000Z'
+    const grant={capability:'tool',resourceScope:['file-a','file-b'],resourceExpiries:{'file-a':boundary}}
+    expect(effectiveResourceGrant(grant,'2026-12-31T23:59:59.999Z',true).resourceScope).toEqual(['file-a','file-b'])
+    expect(effectiveResourceGrant(grant,boundary,true).resourceScope).toEqual(['file-b'])
+    expect(effectiveResourceGrant(grant,boundary,false).expiry).toEqual(boundary)
+    expect(effectiveResourceGrant({...grant,resourceExpiries:{'file-a':'invalid'}},boundary,true).resourceScope).toEqual(['file-b'])
+  })
+
+  it('expires exactly one existing resource at the real tool ingress, preserves siblings and supports older readers', () => {
+    control.pullPermissionState(PHONE.nodeId,0,EPOCH)
+    const sessionId='worker-exp'
+    control.sessions.set(sessionId,{sessionId,projectId:'project-1',role:'worker',nodeId:PHONE.nodeId,
+      workspace:join(directory,'workspaces'),status:'idle',toolProfile:'worker.v1',createdAt:AT,updatedAt:AT})
+    const scope: PermissionScope = {kind:'canonical',controlSessionId:sessionId}
+    const a='mcp__worker__control_report', b='orchestrator_handback'
+    expect(submit(PHONE.nodeId,PHONE.token,record({changeId:'eg',scope,capability:'tool',resourceScope:[a,b]})).results[0]?.code).toBe('applied')
+    const retime=record({changeId:'ed',baseRevision:1,deviceSeq:2,scope,capability:'tool',operation:'change_resource_expiry',
+      resourceScope:[a],expiry:'2000-01-01T00:00:00.000Z'})
+    expect(submit(PHONE.nodeId,PHONE.token,retime).results[0]?.code).toBe('applied')
+    const view=control.pullPermissionState(PHONE.nodeId,0,EPOCH,[],true,true)
+    expect(view.scopes[0]?.effective[0]).toMatchObject({resourceScope:[b],resourceExpiries:{[a]:retime.expiry}})
+    expect(() => control.requireTool(sessionId,'control_report','worker')).toThrow(/deadline/)
+    expect(control.pullPermissionState(PHONE.nodeId,0,EPOCH).changes.map(v=>v.change.operation)).not.toContain('change_resource_expiry')
+    expect(submit(PHONE.nodeId,PHONE.token,record({...retime,changeId:'bad',deviceSeq:3,baseRevision:2,resourceScope:['other']})).results[0]?.code).toBe('invalid_operation')
+    expect(submit(PHONE.nodeId,PHONE.token,record({...retime,changeId:'ec',deviceSeq:4,baseRevision:2,expiry:undefined})).results[0]?.code).toBe('applied')
+    expect(() => control.requireTool(sessionId,'control_report','worker')).not.toThrow()
   })
 
   it('hands the increments of the operation only to a device that asked for them', async () => {

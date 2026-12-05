@@ -11,7 +11,8 @@
  */
 import { Fragment, useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import {
-  cancelExternalSubscription, createExternalSubscription, emitSyntheticEvent, messageOf, put, read, readExternalSubscriptions,
+  cancelExternalSubscription, createExternalSubscription, emitSyntheticEvent, messageOf, put, read, readAndroidCodePairing,
+  readExternalSubscriptions,
   remove, updateExternalSubscription, write, type AuditEntry, type ConsoleProject, type ConsoleTicket,
   type CoordinationDelivery, type DenialAuthorization, type DenialReview, type ExternalDisposition, type ExternalEmitResult,
   type ExternalSubscription, type FastRouteReceipt, type NodeView, type Overview,
@@ -755,8 +756,7 @@ export function StreamSubscriptions(props: { subscriptions: StreamSubscription[]
 /**
  * The observation sources an operator may watch, as the presets the panel offers.
  *
- * They are the control plane's own simulated sources: a chat group and a short message. Nothing outside this control
- * plane is contacted, and the sample values of the panel carry nothing of a person's own.
+ * The Android source receives only facts signed by a paired phone. The remaining sources are entirely simulated.
  */
 interface ExternalSourcePreset {
   /** The source's own id. */
@@ -769,9 +769,14 @@ interface ExternalSourcePreset {
   groupId: boolean
 }
 
-const EXTERNAL_SOURCES: ExternalSourcePreset[] = [
+const ANDROID_NOTIFICATION = 'android-notification'
+const SYNTHETIC_EXTERNAL_SOURCES: ExternalSourcePreset[] = [
   { id: 'synthetic-group-chat', label: '模拟群聊', eventType: 'group.message', groupId: true },
   { id: 'synthetic-sms', label: '模拟短信', eventType: 'sms.received', groupId: false },
+]
+const EXTERNAL_SOURCES: ExternalSourcePreset[] = [
+  ...SYNTHETIC_EXTERNAL_SOURCES,
+  { id: ANDROID_NOTIFICATION, label: '配对手机通知', eventType: 'notification.posted', groupId: false },
 ]
 
 /** The states a subscription reaches. */
@@ -911,6 +916,7 @@ export function ExternalSubscriptions(props: { subscriptions: ExternalSubscripti
               const disposition = recent.get(subscription.subscriptionId)
               const label = EXTERNAL_SOURCES.find(item => item.id === subscription.sourceId)?.label ?? subscription.sourceId
               const dual = isDualLayer(subscription)
+              const isPhone = subscription.sourceId === ANDROID_NOTIFICATION
               return (
                 <LedgerRow key={subscription.subscriptionId}
                   title={`${label} · ${subscription.eventTypes.join('、')}`}
@@ -939,7 +945,7 @@ export function ExternalSubscriptions(props: { subscriptions: ExternalSubscripti
                             disabled={busy}
                             onChange={event => setRetarget(current =>
                               ({ ...current, [subscription.subscriptionId]: event.target.value }))}>
-                            {props.sessions.map(session => (
+                            {props.sessions.filter(session => !isPhone || session.role !== 'router').map(session => (
                               <option key={session.sessionId} value={session.sessionId} disabled={session.deliverable === false}>
                                 {SESSION_ROLE[session.role] ?? session.role} {session.sessionId}
                                 {session.deliverable === false ? '（不可投递）' : ''}
@@ -968,13 +974,16 @@ export function ExternalSubscriptions(props: { subscriptions: ExternalSubscripti
  * They live in the settings, beside the other things an operator sets up once, so the home page stays what it is
  * for: what the control plane is doing today.
  */
-export function ExternalForms(props: { sessions: SessionView[]; refresh: () => void }): ReactElement {
+export function ExternalForms(props: { sessions: SessionView[]; refresh: () => void; revision?: number }): ReactElement {
   const createAction = useAction(props.refresh)
   const injectAction = useAction(props.refresh)
   const [sourceId, setSourceId] = useState('synthetic-group-chat')
   const [groupId, setGroupId] = useState('demo-group-1')
   const [keyword, setKeyword] = useState('示例')
   const [target, setTarget] = useState('')
+  const [phoneTarget, setPhoneTarget] = useState('')
+  const [phoneDevice, setPhoneDevice] = useState('')
+  const [phonePackage, setPhonePackage] = useState('')
   const [dualLayer, setDualLayer] = useState(false)
   const [routeHint, setRouteHint] = useState('')
   const [emitSourceId, setEmitSourceId] = useState('synthetic-group-chat')
@@ -983,7 +992,13 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
   const [emitEventId, setEmitEventId] = useState('demo-event-1')
 
   const source = EXTERNAL_SOURCES.find(item => item.id === sourceId) ?? EXTERNAL_SOURCES[0]!
-  const emitSource = EXTERNAL_SOURCES.find(item => item.id === emitSourceId) ?? EXTERNAL_SOURCES[0]!
+  const emitSource = SYNTHETIC_EXTERNAL_SOURCES.find(item => item.id === emitSourceId) ?? SYNTHETIC_EXTERNAL_SOURCES[0]!
+  const isPhone = source.id === ANDROID_NOTIFICATION
+  const useDualLayer = dualLayer && !isPhone
+  const pairing = useLoaded(async () => isPhone ? (await readAndroidCodePairing()).devices : [],
+    props.revision ?? 0, sourceId)
+  const phones = pairing.error ? [] : pairing.data ?? []
+  const phoneTargets = props.sessions.filter(session => session.deliverable !== false && session.role !== 'router')
   // A Session that cannot be messaged is not a target: the control plane would refuse it, so the console says so
   // instead of offering it.
   const deliverable = props.sessions.filter(session => session.deliverable !== false)
@@ -997,11 +1012,34 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
   const create = (): void => {
     if (createAction.state.busy) return
     const text = keyword.trim()
+    if (isPhone) {
+      const packageName = phonePackage.trim()
+      if (!phones.some(phone => phone.nodeId === phoneDevice) || !phoneTargets.some(session => session.sessionId === phoneTarget)
+        || !/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/.test(packageName)) {
+        createAction.run(() => Promise.reject(new Error('请选择已配对手机和目标会话，并填入完整应用包名。')))
+        return
+      }
+      createAction.run(async () => {
+        await createExternalSubscription({
+          sourceId: source.id,
+          eventTypes: [source.eventType],
+          fields: [
+            { path: 'nodeId', op: 'exact', value: phoneDevice },
+            { path: 'packageName', op: 'exact', value: packageName },
+          ],
+          targetSessionId: phoneTarget,
+          deliveryMode: 'direct_designated',
+        })
+        setPhonePackage('')
+        setPhoneTarget('')
+      }, '外部事件订阅已创建')
+      return
+    }
     if (text === '') {
       createAction.run(() => Promise.reject(new Error('请填写文本关键词：订阅至少要有一个字段条件。')))
       return
     }
-    if (!dualLayer && target === '') {
+    if (!useDualLayer && target === '') {
       createAction.run(() => Promise.reject(new Error('请选择被唤醒的目标会话。')))
       return
     }
@@ -1015,10 +1053,10 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
         eventTypes: [source.eventType],
         fields,
         // The two-layer mode has no fixed target: the fast route names one per event, so no target is sent at all.
-        ...(dualLayer ? {} : { targetSessionId: target }),
+        ...(useDualLayer ? {} : { targetSessionId: target }),
         // The direct delivery is what a subscription gets; the two-layer one only when the operator ticked the box.
-        deliveryMode: dualLayer ? 'dual_layer_router' : 'direct_designated',
-        ...(dualLayer && routeHint.trim() !== '' ? { routeHint: routeHint.trim() } : {}),
+        deliveryMode: useDualLayer ? 'dual_layer_router' : 'direct_designated',
+        ...(useDualLayer && routeHint.trim() !== '' ? { routeHint: routeHint.trim() } : {}),
       })
       setKeyword('')
       setRouteHint('')
@@ -1066,12 +1104,38 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
                   onChange={event => setGroupId(event.target.value)} placeholder="demo-group-1" />
               </div>
             ) : null}
-            <div className="form-block">
-              <label htmlFor="external-keyword">文本关键词（必填，包含匹配）</label>
-              <input id="external-keyword" value={keyword} maxLength={256} required disabled={createAction.state.busy}
-                onChange={event => setKeyword(event.target.value)} placeholder="示例" />
-            </div>
-            {dualLayer ? (
+            {isPhone ? (
+              <>
+                <div className="form-block">
+                  <label htmlFor="external-phone">已配对手机</label>
+                  <select id="external-phone" value={phoneDevice} required
+                    disabled={createAction.state.busy || phones.length === 0}
+                    onChange={event => setPhoneDevice(event.target.value)}>
+                    <option value="">选择手机</option>
+                    {phones.map(phone => <option key={phone.nodeId} value={phone.nodeId}>
+                      {phone.label || phone.nodeId}
+                    </option>)}
+                  </select>
+                  {pairing.error ? <p className="notice warning">无法读取已配对手机。请在「节点」检查配对状态。</p> : null}
+                  {!pairing.error && pairing.data && phones.length === 0
+                    ? <p className="quiet">先在「节点」用六位码配对手机。</p> : null}
+                </div>
+                <div className="form-block">
+                  <label htmlFor="external-phone-package">应用包名（精确匹配）</label>
+                  <input id="external-phone-package" value={phonePackage} maxLength={223} required spellCheck={false}
+                    autoCapitalize="none" disabled={createAction.state.busy}
+                    onChange={event => setPhonePackage(event.target.value)} placeholder="com.example.app" />
+                  <p className="quiet">手机端也要允许这个应用。只转发应用包名和通知时间，不转发标题或正文。</p>
+                </div>
+              </>
+            ) : (
+              <div className="form-block">
+                <label htmlFor="external-keyword">文本关键词（必填，包含匹配）</label>
+                <input id="external-keyword" value={keyword} maxLength={256} required disabled={createAction.state.busy}
+                  onChange={event => setKeyword(event.target.value)} placeholder="示例" />
+              </div>
+            )}
+            {useDualLayer ? (
               <div className="form-block">
                 <span className="quiet">目标会话</span>
                 <p className="quiet">
@@ -1081,10 +1145,12 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
             ) : (
               <div className="form-block">
                 <label htmlFor="external-target">目标会话（被唤醒的那一个）</label>
-                <select id="external-target" value={target} disabled={createAction.state.busy || deliverable.length === 0}
-                  onChange={event => setTarget(event.target.value)}>
-                  {deliverable.length === 0 ? <option value="">没有可投递的会话</option> : null}
-                  {props.sessions.map(session => (
+                <select id="external-target" value={isPhone ? phoneTarget : target} required
+                  disabled={createAction.state.busy || (isPhone ? phoneTargets : deliverable).length === 0}
+                  onChange={event => isPhone ? setPhoneTarget(event.target.value) : setTarget(event.target.value)}>
+                  {isPhone ? <option value="">{phoneTargets.length === 0 ? '没有可投递的会话' : '选择会话'}</option>
+                    : deliverable.length === 0 ? <option value="">没有可投递的会话</option> : null}
+                  {(isPhone ? phoneTargets : props.sessions).map(session => (
                     <option key={session.sessionId} value={session.sessionId} disabled={session.deliverable === false}>
                       {SESSION_ROLE[session.role] ?? session.role} {session.sessionId}
                       {session.deliverable === false ? '（不可投递）' : ''}
@@ -1094,7 +1160,7 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
               </div>
             )}
           </div>
-          <label className="external-optin" htmlFor="external-dual-layer">
+          {!isPhone ? <label className="external-optin" htmlFor="external-dual-layer">
             <input type="checkbox" id="external-dual-layer" checked={dualLayer} disabled={createAction.state.busy}
               onChange={event => setDualLayer(event.target.checked)} />
             <span>
@@ -1103,8 +1169,8 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
                 默认关闭：不勾选时事件直送上面那个会话，绕过 Router。勾选后事件先交给 Router 分流（每 5 分钟最多唤醒 1 次），没有固定目标，也可以另填一条路由提示。
               </span>
             </span>
-          </label>
-          {dualLayer ? (
+          </label> : null}
+          {useDualLayer ? (
             <>
               <p className="notice warning" role="status">
                 两层路由的限流更严格：控制面每个订阅 5 分钟最多唤醒 1 次（直送是每分钟 3 次），超出的事件只记为「已限流」，不会送达任何会话；而且事件要多走一跳，投递更慢。
@@ -1120,7 +1186,10 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
             </>
           ) : null}
           <div className="detail-actions">
-            <button type="submit" className="action primary" disabled={createAction.state.busy}>创建订阅</button>
+            <button type="submit" className="action primary"
+              disabled={createAction.state.busy || (isPhone && (phones.length === 0 || phoneTargets.length === 0))}>
+              创建订阅
+            </button>
           </div>
           <ActionLine state={createAction.state} />
         </form>
@@ -1137,7 +1206,8 @@ export function ExternalForms(props: { sessions: SessionView[]; refresh: () => v
               <label htmlFor="external-emit-source">观察源</label>
               <select id="external-emit-source" value={emitSourceId} disabled={injectAction.state.busy}
                 onChange={event => setEmitSourceId(event.target.value)}>
-                {EXTERNAL_SOURCES.map(item => <option key={item.id} value={item.id}>{item.label}（{item.eventType}）</option>)}
+                {SYNTHETIC_EXTERNAL_SOURCES.map(item =>
+                  <option key={item.id} value={item.id}>{item.label}（{item.eventType}）</option>)}
               </select>
             </div>
             {emitSource.groupId ? (

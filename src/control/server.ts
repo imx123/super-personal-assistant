@@ -833,6 +833,20 @@ export class ControlPlaneServer {
         const out = await this.control.phoneTasks.call(node, body)
         return json(res, out.status, out.body)
       }
+      // Installation-signed source observations need no connected Android Worker and cannot open the console.
+      const notificationSource = /^\/v1\/nodes\/([^/]+)\/external-notifications$/.exec(url.pathname)
+      if (method === 'POST' && notificationSource) {
+        const node = decodeURIComponent(notificationSource[1]!)
+        this.nodeOwner(req, node)
+        if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+          throw new HttpError(415, 'Expected JSON')
+        }
+        res.setHeader('Cache-Control', 'no-store')
+        const body = await readJson(req, 4096)
+        this.nodeOwner(req, node)
+        await this.control.receiveAndroidNotification(node, body)
+        return json(res, 202, { accepted: true })
+      }
       const workIntents = /^\/v1\/nodes\/([^/]+)\/work-intents$/.exec(url.pathname)
       if (method === 'POST' && workIntents) {
         return await this.handleNodeWorkIntent(req, res, decodeURIComponent(workIntents[1]!))
@@ -2160,7 +2174,7 @@ export class ControlPlaneServer {
     const exactResourceRevoke = url.searchParams.get('exactResourceRevoke') === '1'
     let answer: PermissionPullResponse
     try {
-      answer = this.control.pullPermissionState(nodeId, after, epoch, known, exactResourceRevoke)
+      answer = this.control.pullPermissionState(nodeId, after, epoch, known, exactResourceRevoke, url.searchParams.get('exactResourceExpiry') === '1')
     } catch (error) {
       // The hub refuses a device that comes back with an epoch it used before: that is an old backup, and it may not
       // pull the state of the control plane under an epoch that is gone.

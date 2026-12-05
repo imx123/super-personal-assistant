@@ -106,7 +106,7 @@ function ExternalSettings(props: { revision: number; refresh: () => void }): Rea
       <h2>外部事件</h2>
       <p className="quiet">新建订阅和注入模拟事件放在这里：它们是布置一次的事，不属于今天的工作。</p>
       {sessions.error ? <p className="notice failure">{sessions.error}</p> : null}
-      <ExternalForms sessions={sessions.data?.sessions ?? []} refresh={props.refresh} />
+      <ExternalForms sessions={sessions.data?.sessions ?? []} refresh={props.refresh} revision={props.revision} />
     </section>
   )
 }

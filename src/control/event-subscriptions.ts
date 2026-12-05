@@ -41,6 +41,8 @@ import { readContext, type CoordinationDeliveryKind, type CoordinationDeliveryRo
 import { fastRoute, type FastRouteDecision, type FastRouteFacts } from './fast-router.ts'
 import type { NodeResolutionResult, ResolvedTarget } from './node-resolver.ts'
 import { compilePattern, safeMatches, PatternError } from './safe-regex.ts'
+import { ANDROID_NOTIFICATION_SOURCE, ANDROID_NOTIFICATION_EVENT, androidNotificationFresh,
+  validNotificationNodeId, validNotificationPackage, type AndroidNotificationSource } from './android-notification-source.ts'
 
 /**
  * How an event reaches the Session it wakes.
@@ -131,6 +133,10 @@ export interface SyntheticEvent {
   eventType: string
   /** The payload the rules are matched against. */
   payload: Record<string, unknown>
+}
+
+interface SourcedEvent extends SyntheticEvent {
+  readonly androidSource?: AndroidNotificationSource
 }
 
 /** One subscription, as the console reads it. */
@@ -284,6 +290,7 @@ const OBSERVATION_NOTE = [
 const BUILTIN_SOURCES: Record<string, { eventTypes: string[]; required: string[] }> = {
   'synthetic-group-chat': { eventTypes: ['group.message'], required: ['groupId', 'text'] },
   'synthetic-sms': { eventTypes: ['sms.received'], required: ['text'] },
+  [ANDROID_NOTIFICATION_SOURCE]: { eventTypes: [ANDROID_NOTIFICATION_EVENT], required: ['nodeId', 'packageName', 'postedAt'] },
 }
 
 /**
@@ -453,6 +460,8 @@ export class ExternalSubscriptionError extends Error {
  * control plane holds and how a message reaches a Session.
  */
 export interface EventSubscriptionHost {
+  /** Authorization for previously authenticated phone-source data, also used when the outbox is recovered. */
+  androidSourceActive?(source: AndroidNotificationSource): boolean
   /** The current time, as the control plane's own clock reads it. */
   now(): string
   /** The node this control plane talks to. */
@@ -1006,11 +1015,36 @@ export class EventSubscriptionService {
    * it did.
    */
   async emit(event: SyntheticEvent): Promise<ExternalEmitResult> {
+    if (this.sourceIdOf(event.sourceId) === ANDROID_NOTIFICATION_SOURCE) {
+      throw new ExternalSubscriptionError(403, 'INVALID', 'Android events require an authenticated installation')
+    }
+    return this.emitSource(event)
+  }
+
+  /** Called only after authenticating a signed event submitted using the source node's credential. */
+  async emitAndroidNotification(eventId: string, packageName: string, source: AndroidNotificationSource):
+  Promise<ExternalEmitResult> {
+    const event: SourcedEvent = { sourceId: ANDROID_NOTIFICATION_SOURCE, eventId,
+      eventType: ANDROID_NOTIFICATION_EVENT, payload: { nodeId: source.nodeId, packageName, postedAt: source.postedAt },
+      androidSource: source }
+    if (!this.authorizedAndroidSource(source) || !this.candidates(event.sourceId, event.eventType).some(row =>
+      row.status === 'active' && Date.parse(row.leaseExpiresAt) > Date.parse(this.host.now()) && this.matches(row, event))) {
+      throw new ExternalSubscriptionError(403, 'INVALID', 'This phone source is no longer authorized for that application')
+    }
+    return this.emitSource(event)
+  }
+
+  private authorizedAndroidSource(source: AndroidNotificationSource | undefined): boolean {
+    return source !== undefined && androidNotificationFresh(source, this.host.now())
+      && this.host.androidSourceActive?.(source) === true
+  }
+
+  private async emitSource(event: SourcedEvent): Promise<ExternalEmitResult> {
     const sourceId = this.sourceIdOf(event.sourceId)
     const eventId = this.eventIdOf(event.eventId)
     const eventType = this.eventTypeOf(event.eventType)
     const payload = this.payloadOf(sourceId, eventType, event.payload)
-    const published: SyntheticEvent = { sourceId, eventId, eventType, payload }
+    const published: SourcedEvent = { ...event, sourceId, eventId, eventType, payload }
     const result: ExternalEmitResult = {
       sourceId,
       eventId,
@@ -1076,6 +1110,8 @@ export class EventSubscriptionService {
     const mode = this.modeOf(input.deliveryMode)
     const routeHint = this.routeHintOf(input.routeHint)
     const semanticHint = this.semanticHintOf(input.semanticHint)
+    this.checkAndroidSubscription(sourceId, owner.ownerRole, mode, conditions, routeHint, semanticHint,
+      input.targetSessionId?.trim())
     const at = this.host.now()
 
     let targetSessionId = ''
@@ -1167,6 +1203,8 @@ export class EventSubscriptionService {
     const conditions = patch.fields === undefined ? current.conditions : this.conditionsOf(patch.fields)
     const routeHint = patch.routeHint === undefined ? current.routeHint : this.routeHintOf(patch.routeHint)
     const semanticHint = patch.semanticHint === undefined ? current.semanticHint : this.semanticHintOf(patch.semanticHint)
+    this.checkAndroidSubscription(current.sourceId, owner, current.deliveryMode, conditions, routeHint, semanticHint,
+      patch.targetSessionId?.trim() ?? current.targetSessionId)
     let target = current
     if (patch.targetSessionId !== undefined) {
       const sessionId = this.sessionIdOf(patch.targetSessionId)
@@ -1403,7 +1441,10 @@ export class EventSubscriptionService {
    * The order matters. The subscription and its creator are read first, so a lease that ran out or a creator that is
    * gone stops the event. The duplicate comes next, so a replay never reaches the transport.
    */
-  private authority(plan: DeliveryPlan, event: SyntheticEvent): Authority {
+  private authority(plan: DeliveryPlan, event: SourcedEvent): Authority {
+    if (event.sourceId === ANDROID_NOTIFICATION_SOURCE && !this.authorizedAndroidSource(event.androidSource)) {
+      return { kind: 'blocked', reason: 'the Android source is no longer authorized', scopeLoss: false }
+    }
     const current = this.subscriptionOf(plan.subscriptionId)
     if (current === undefined || current.status !== 'active') {
       return { kind: 'blocked', reason: 'the subscription is over', scopeLoss: false }
@@ -1571,7 +1612,7 @@ export class EventSubscriptionService {
    * really goes to, so a recovery reads the very same binding: the rules that are in force when the event is accepted are
    * the rules it goes out under, and a record of an older shape may not carry the delivery out at all.
    */
-  private acceptWakeup(row: ExternalSubscriptionRow, event: SyntheticEvent, targetSessionId: string): AcceptedWakeup {
+  private acceptWakeup(row: ExternalSubscriptionRow, event: SourcedEvent, targetSessionId: string): AcceptedWakeup {
     const envelope = this.envelope(row, event)
     const text = row.deliveryMode === 'dual_layer_router' && targetSessionId === this.host.routerSessionId()
       ? `${OBSERVATION_NOTE}\n${envelope}`
@@ -1597,7 +1638,7 @@ export class EventSubscriptionService {
       expectedNodeTrustEpoch: 0,
       payload: text,
       context: { kind: 'external_wakeup', subscriptionId: row.subscriptionId, sourceId: event.sourceId,
-        eventId: event.eventId, revision: row.revision },
+        eventId: event.eventId, revision: row.revision, ...(event.androidSource ? { androidSource: event.androidSource } : {}) },
     })
     return { delivery, text, key }
   }
@@ -1611,6 +1652,12 @@ export class EventSubscriptionService {
   private async send(row: ExternalSubscriptionRow, event: SyntheticEvent, targetSessionId: string,
     accepted: AcceptedWakeup): Promise<DeliveryOutcome> {
     const { delivery, text, key } = accepted
+    const assertAuthority = (): void => {
+      if (event.sourceId === ANDROID_NOTIFICATION_SOURCE && !this.authorizedAndroidSource((event as SourcedEvent).androidSource)) {
+        throw new ExternalDeliveryStaleError('the Android source is no longer authorized')
+      }
+      this.assertSendable(row, targetSessionId, row.revision)
+    }
     try {
       // The delivery is claimed before it goes out: the record says it is on its way, so a restart knows that the outcome
       // has to be asked about rather than guessed.
@@ -1618,8 +1665,7 @@ export class EventSubscriptionService {
         this.settle(row.subscriptionId, event.sourceId, event.eventId, 'failed', 'the delivery was already claimed')
         return { status: 'failed', reason: 'the delivery was already claimed' }
       }
-      await this.host.deliver(targetSessionId, text, key, () => { this.assertSendable(row, targetSessionId, row.revision) },
-        () => { this.assertSendable(row, targetSessionId, row.revision) }, 'external_wakeup')
+      await this.host.deliver(targetSessionId, text, key, assertAuthority, assertAuthority, 'external_wakeup')
     } catch (error) {
       if (error instanceof NodeUnconfirmedError) {
         // The receipt is missing: the event may have arrived, and it is never sent again on a guess.
@@ -1670,6 +1716,9 @@ export class EventSubscriptionService {
     const context = readContext(row.context)
     if (context === undefined || context.kind !== 'external_wakeup') {
       return { ok: false, outcome: 'closed', status: 'rejected_stale_or_revoked', reason: 'this delivery names no wake-up' }
+    }
+    if (context.sourceId === ANDROID_NOTIFICATION_SOURCE && !this.authorizedAndroidSource(context.androidSource)) {
+      return { ok: false, outcome: 'closed', status: 'rejected_stale_or_revoked', reason: 'the Android source is no longer authorized' }
     }
     const current = this.subscriptionOf(context.subscriptionId)
     if (current === undefined || current.status !== 'active') {
@@ -2388,11 +2437,24 @@ export class EventSubscriptionService {
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(source)) {
       throw new ExternalSubscriptionError(400, 'INVALID', 'A source id must be a lower case name')
     }
-    if (!source.startsWith('synthetic-')) {
-      throw new ExternalSubscriptionError(400, 'INVALID',
-        'Only the synthetic sources exist in this build; a real source is not connected')
+    if (!source.startsWith('synthetic-') && source !== ANDROID_NOTIFICATION_SOURCE) {
+      throw new ExternalSubscriptionError(400, 'INVALID', 'The specified source is not connected')
     }
     return source
+  }
+
+  private checkAndroidSubscription(sourceId: string, owner: ExternalOwnerRole, mode: ExternalDeliveryMode,
+    conditions: ExternalFieldCondition[], routeHint: string, semanticHint: string, targetSessionId?: string): void {
+    if (sourceId !== ANDROID_NOTIFICATION_SOURCE) return
+    const exact = (name: string): string | undefined => conditions.find(condition =>
+      (condition.path === name || condition.path === `payload.${name}`) && condition.op === 'exact')?.value
+    if (owner !== 'operator' || mode !== 'direct_designated' || routeHint !== '' || semanticHint !== ''
+        || !targetSessionId || targetSessionId === this.host.routerSessionId()
+        || conditions.length !== 2 || !validNotificationNodeId(exact('nodeId'))
+        || !validNotificationPackage(exact('packageName'))) {
+      throw new ExternalSubscriptionError(400, 'INVALID',
+        'Phone notifications require an operator, a designated non-Router Session and exact phone and app conditions')
+    }
   }
 
   /** The kinds of event a subscription watches. */

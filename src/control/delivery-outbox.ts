@@ -32,6 +32,7 @@
  * time. A re-send that was claimed and then refused before the transport never left, so its budget goes back to the
  * delivery, and the recovery that owns it carries it out when the target may be reached again.
  */
+import { readAndroidNotificationSource, type AndroidNotificationSource } from './android-notification-source.ts'
 import { randomUUID } from 'node:crypto'
 import type { Store } from '../app/store.ts'
 import { redact } from '../infra/redact.ts'
@@ -126,6 +127,7 @@ export type DeliveryContext =
   | { readonly kind: 'stream_digest'; readonly subscriptionId: string; readonly fromSeq: number; readonly toSeq: number }
   | { readonly kind: 'denial_review'; readonly noticeId: string; readonly scopeKey: string }
   | { readonly kind: 'external_wakeup'; readonly subscriptionId: string; readonly sourceId: string;
+    readonly androidSource?: AndroidNotificationSource;
     readonly eventId: string; readonly revision: number }
 
 /** One delivery of one coordination, as the durable record holds it. */
@@ -1273,14 +1275,16 @@ export function readContext(raw: string): DeliveryContext | undefined {
       return typeof value.noticeId === 'string'
         ? { kind: 'denial_review', noticeId: value.noticeId, scopeKey: typeof value.scopeKey === 'string' ? value.scopeKey : '' }
         : undefined
-    case 'external_wakeup':
+    case 'external_wakeup': {
+      const androidSource = readAndroidNotificationSource(value.androidSource)
       // The revision is the rule the wake-up was planned under. A context that does not carry it — one of an older
       // shape, or one that was only partly written — may not authorize a dispatch, so it is not a wake-up at all.
       return typeof value.subscriptionId === 'string' && typeof value.sourceId === 'string' && typeof value.eventId === 'string'
         && typeof value.revision === 'number' && Number.isInteger(value.revision) && value.revision >= 1
         ? { kind: 'external_wakeup', subscriptionId: value.subscriptionId, sourceId: value.sourceId,
-          eventId: value.eventId, revision: value.revision }
+          eventId: value.eventId, revision: value.revision, ...(androidSource ? { androidSource } : {}) }
         : undefined
+    }
     default:
       return undefined
   }

@@ -53,6 +53,7 @@ import { NodeExecutor, type DeliveryOutcome } from './executor.ts'
 import { ExternalSubscriptionError, EventSubscriptionService, type ExternalDispositionView, type ExternalEmitResult,
   type ExternalSubscriptionInput, type ExternalSubscriptionPatch, type ExternalSubscriptionView,
   type SyntheticEvent } from './event-subscriptions.ts'
+import { androidNotificationCanonical, readAndroidNotification, scopedAndroidNotificationId } from './android-notification-source.ts'
 import { asksForAuthority, asksForIrreversible, FAST_ROUTE_MIN_CONFIDENCE, fastRoute, type FastRouteDecision, type FastRouteFacts, type FastRouteOutcome,
   type FastRouteStage, type FastRouteTarget } from './fast-router.ts'
 import { pmReportKey, pmReportMessage, type PmReportFacts } from './pm-report.ts'
@@ -2840,6 +2841,8 @@ export class ControlPlane {
       // asked whether an event is interesting, and the event never goes through the Router.
       this.externalEvents = new EventSubscriptionService(this.store, this.outbox, {
         now: () => this.now(),
+        androidSourceActive: source => this.nodeIsAndroid(source.nodeId)
+          && this.ingress.currentInstallationKey(source.nodeId, source.installationId, source.keyId),
         nodeId: () => this.options.nodeId,
         backendId: () => CONTROL_BACKEND,
         session: sessionId => this.sessions.get(sessionId),
@@ -6165,8 +6168,8 @@ export class ControlPlane {
    * state, the cursor and the confirmations exactly as before.
    */
   pullPermissionState(deviceId: string, after: number, epoch: string, known?: readonly string[],
-    exactResourceRevoke = false): PermissionPullResponse {
-    return this.permissions.pull(deviceId, after, epoch, known, exactResourceRevoke)
+    exactResourceRevoke = false, exactResourceExpiry = false): PermissionPullResponse {
+    return this.permissions.pull(deviceId, after, epoch, known, exactResourceRevoke, exactResourceExpiry)
   }
 
   /**
@@ -7900,6 +7903,10 @@ export class ControlPlane {
       this.recordDenial(record, toolName, 'ROLE_TOOL_DENIED', callId)
       throw new ToolCallError('forbidden', `A ${roles.map(item => toolRoleLabel(item)).join(' or ')} Session token is required`)
     }
+    if (!this.permissions.deadlineAllows(sessionId, [toolName, `mcp__worker__${toolName}`])) {
+      this.recordDenial(record, toolName, 'MANDATE_EXCEEDED', callId)
+      throw new ToolCallError('forbidden', 'The synchronized deadline for this resource has elapsed')
+    }
     const decision = roleToolDecision(profileFor(record.toolProfile), toolName)
     if (!decision.allowed) {
       this.recordDenial(record, toolName, decision.reasonCode ?? 'ROLE_TOOL_DENIED', callId)
@@ -8232,6 +8239,27 @@ export class ControlPlane {
   async emitSyntheticEvent(event: SyntheticEvent): Promise<ExternalEmitResult> {
     try {
       return await this.externalEvents.emit(event)
+    } catch (error) {
+      if (error instanceof ExternalSubscriptionError) throw new OperatorError(error.status, error.reason)
+      throw error
+    }
+  }
+
+  /** An observation from an authenticated Android installation; nobody can publish it as an operator tool. */
+  async receiveAndroidNotification(nodeId: string, value: unknown): Promise<void> {
+    const event = readAndroidNotification(nodeId, value)
+    if (event === undefined) throw new OperatorError(400, 'Invalid notification observation')
+    const { source, eventId, packageName, signature } = event
+    if (!this.nodeIsAndroid(nodeId) || !this.ingress.verifyUserConfirmation(nodeId, {
+      installationId: source.installationId,
+      keyId: source.keyId,
+      canonicalInput: androidNotificationCanonical(source, eventId, packageName),
+      signature,
+    }).ok) {
+      throw new OperatorError(403, 'This installation cannot publish Android notifications')
+    }
+    try {
+      await this.externalEvents.emitAndroidNotification(scopedAndroidNotificationId(source, eventId), packageName, source)
     } catch (error) {
       if (error instanceof ExternalSubscriptionError) throw new OperatorError(error.status, error.reason)
       throw error

@@ -776,6 +776,13 @@ export class MemoryIngressHub {
     return { ok: true }
   }
 
+  /** Check only whether the previously verified installation key is still trusted, without re-verifying data. */
+  currentInstallationKey(nodeId: string, installationId: string, keyId: string): boolean {
+    if (this.nodeRefusal(nodeId) !== undefined) return false
+    const key = this.keyOf(nodeId, installationId, keyId)
+    return key !== undefined && key.retiredAt === '' && key.revokedAt === ''
+  }
+
   /**
    * The review of one intent of one device.
    *
